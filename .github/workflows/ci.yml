@@ -402,11 +402,16 @@ jobs:
             Add-PrepareLog "result=fail reason=missing-exe"
             throw "未找到 $exe"
           }
-          $swDest = Join-Path (Split-Path -Parent $exe) "opengl32sw.dll"
-          if (Test-Path -LiteralPath $swDest) {
-            Remove-Item -LiteralPath $swDest -Force
-            Add-PrepareLog "removed-existing=$swDest"
+          $binDir = Split-Path -Parent $exe
+          # Qt/OCCT 必须共用 exe 旁同一份 Mesa，模块名必须是 opengl32.dll（不是 opengl32sw.dll）。
+          foreach ($stale in @("opengl32.dll", "opengl32sw.dll")) {
+            $stalePath = Join-Path $binDir $stale
+            if (Test-Path -LiteralPath $stalePath) {
+              Remove-Item -LiteralPath $stalePath -Force
+              Add-PrepareLog "removed-existing=$stalePath"
+            }
           }
+          $swDest = Join-Path $binDir "opengl32.dll"
           $swUrl = "https://download.qt.io/development_releases/prebuilt/llvmpipe/windows/opengl32sw-64-mesa_11_2_2-signed_sha256.7z"
           $swSha = "c61f801c1760aa24b02c7a8354323cddf368b86f8f5c34b50b3b224f7d728afd"
           $swArchive = Join-Path $env:RUNNER_TEMP "opengl32sw-64-mesa_11_2_2-signed_sha256.7z"
@@ -438,9 +443,10 @@ jobs:
           if ($copied.Hash -ne $sourceHash.Hash) {
             if (Test-Path -LiteralPath $swDest) { Remove-Item -LiteralPath $swDest -Force }
             Add-PrepareLog "result=fail reason=copy-hash"
-            throw "复制后的 opengl32sw.dll 与解压文件不一致"
+            throw "复制后的 opengl32.dll 与解压文件不一致"
           }
           Add-PrepareLog "result=ok"
+          Add-PrepareLog "dest=$swDest"
           Add-PrepareLog "dll=$swDest"
           Add-PrepareLog "dll_sha256=$($copied.Hash.ToLowerInvariant())"
           "dll=$swDest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
@@ -463,8 +469,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($swDest) -or -not (Test-Path -LiteralPath $swDest)) {
             throw "本次 software DLL 未准备好: $swDest"
           }
+          if ([IO.Path]::GetFileName($swDest) -ne "opengl32.dll") {
+            throw "software DLL 必须是 exe 旁的 opengl32.dll，实际: $swDest"
+          }
           # 仅本 step。offscreen 启动和 ctest 子进程继承；不写 GITHUB_ENV。
-          $env:QT_OPENGL = "software"
+          # 与 OCCT 共用 exe 旁 opengl32.dll（Mesa）；不要 QT_OPENGL=software。
+          $env:STEPLENS_SOFTWARE_GL = "1"
+          $env:QT_OPENGL = "desktop"
+          Write-Host "STEPLENS_SOFTWARE_GL=$env:STEPLENS_SOFTWARE_GL"
           Write-Host "QT_OPENGL=$env:QT_OPENGL"
           Write-Host "software_dll=$swDest"
           $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
@@ -549,8 +561,13 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($swDest) -or -not (Test-Path -LiteralPath $swDest)) {
             throw "本次 software DLL 未准备好: $swDest"
           }
-          # 仅本 step。三路 ctest 子进程继承 software；不写 GITHUB_ENV。
-          $env:QT_OPENGL = "software"
+          if ([IO.Path]::GetFileName($swDest) -ne "opengl32.dll") {
+            throw "software DLL 必须是 exe 旁的 opengl32.dll，实际: $swDest"
+          }
+          # 仅本 step。三路 ctest 子进程继承；不写 GITHUB_ENV。不要 QT_OPENGL=software。
+          $env:STEPLENS_SOFTWARE_GL = "1"
+          $env:QT_OPENGL = "desktop"
+          Write-Host "STEPLENS_SOFTWARE_GL=$env:STEPLENS_SOFTWARE_GL"
           Write-Host "QT_OPENGL=$env:QT_OPENGL"
           Write-Host "software_dll=$swDest"
           $ctestLog = Join-Path $env:RUNNER_TEMP "app-exit-viewer.log"
@@ -617,11 +634,17 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($swDest) -or -not (Test-Path -LiteralPath $swDest)) {
             throw "本次 software DLL 未准备好: $swDest"
           }
-          # 仅本 step。帧验收进程继承 software、Qt 插件和 OCCT DLL；不写 GITHUB_ENV。
+          if ([IO.Path]::GetFileName($swDest) -ne "opengl32.dll") {
+            throw "software DLL 必须是 exe 旁的 opengl32.dll，实际: $swDest"
+          }
+          # 仅本 step。帧验收进程继承 exe 旁 Mesa opengl32.dll、Qt 插件和 OCCT DLL；不写 GITHUB_ENV。
+          # 不要 QT_OPENGL=software，也不要用 QT_QPA_PLATFORM=offscreen 冒充像素通过。
           $env:QT_PLUGIN_PATH = Join-Path $env:QTDIR "plugins"
           $vcpkgBin = Join-Path (Get-Location) "build\msvc\vcpkg_installed\x64-windows\bin"
           $env:PATH = "$vcpkgBin;$(Join-Path $env:QTDIR 'bin');$env:PATH"
-          $env:QT_OPENGL = "software"
+          $env:STEPLENS_SOFTWARE_GL = "1"
+          $env:QT_OPENGL = "desktop"
+          Write-Host "STEPLENS_SOFTWARE_GL=$env:STEPLENS_SOFTWARE_GL"
           Write-Host "QT_OPENGL=$env:QT_OPENGL"
           Write-Host "software_dll=$swDest"
           if (Test-Path Env:QT_QPA_PLATFORM) { Remove-Item Env:QT_QPA_PLATFORM }

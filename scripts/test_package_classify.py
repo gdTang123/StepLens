@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +126,9 @@ if pkg.is_system_dll("icuuc.dll") or "icuuc.dll" in pkg.SYSTEM_DLLS:
 for name in ("icuuc64.dll", "icuin.dll", "icu.dll", "icuuc1.dll", "mystery.dll"):
     if pkg.is_system_dll(name):
         fail("similar or unknown allowed: " + name)
+for name in ("opengl32.dll", "OPENGL32.DLL", "opengl32sw.dll", "OpenGL32SW.dll"):
+    if not pkg.is_mesa_sidecar_dll(name) or not pkg.is_system_dll(name):
+        fail("mesa sidecar must be skipped: " + name)
 if set(SYMBOLS) != pkg.ICUUC_ENTRIES or len(pkg.ICUUC_ENTRIES) != 20:
     fail("entry set drifted")
 if pkg.ICUUC_SHA256 != "39175459c4837c8cc0f709a637fb6eadb25d696785109c8393559ec876f02703":
@@ -311,5 +315,36 @@ with tempfile.TemporaryDirectory() as raw:
         fail("zlib without license was copied")
     if "z.dll" not in observe_text(bindir).split("refused_names=", 1)[1].split("\n", 1)[0]:
         fail("zlib missing evidence was not refused")
+
+with tempfile.TemporaryDirectory() as raw:
+    root = Path(raw)
+    prefix = root / "prefix"
+    app = prefix / "StepLens"
+    app.mkdir(parents=True)
+    (app / "StepLens.exe").write_bytes(b"MZ-app")
+    (app / "Qt6Core.dll").write_bytes(b"qt-bytes")
+    (app / "opengl32.dll").write_bytes(b"mesa-bait")
+    (app / "opengl32sw.dll").write_bytes(b"mesa-bait-sw")
+    for path in list(app.rglob("*")):
+        if path.is_file() and pkg.is_mesa_sidecar_dll(path.name):
+            path.unlink()
+    if (app / "opengl32.dll").exists() or (app / "opengl32sw.dll").exists():
+        fail("mesa bait not removed from staging")
+    # 再放一次诱饵，确认写 zip 时仍跳过（即使 unlink 漏了）。
+    (app / "opengl32.dll").write_bytes(b"mesa-bait-again")
+    (app / "opengl32sw.dll").write_bytes(b"mesa-bait-sw-again")
+    out = root / "StepLens.zip"
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(app.rglob("*")):
+            if not path.is_file():
+                continue
+            if pkg.is_mesa_sidecar_dll(path.name):
+                continue
+            archive.write(path, path.relative_to(prefix).as_posix())
+    names = [name.lower() for name in zipfile.ZipFile(out).namelist()]
+    if any(name.endswith("opengl32.dll") or name.endswith("opengl32sw.dll") for name in names):
+        fail("mesa sidecar leaked into zip: " + repr(names))
+    if "steplens/steplens.exe" not in names:
+        fail("expected app member missing: " + repr(names))
 
 print("package_classify_ok")

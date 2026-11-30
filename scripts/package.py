@@ -67,6 +67,7 @@ SYSTEM_DLLS = frozenset(
         "oleacc.dll",
         "oleaut32.dll",
         "opengl32.dll",
+        "opengl32sw.dll",
         "powrprof.dll",
         "profapi.dll",
         "propsys.dll",
@@ -146,9 +147,17 @@ def _configure_stdio() -> None:
         reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
+# CI 旁路 Mesa 会写成 exe 旁的 opengl32.dll；绿色版 zip 绝不能带走这两名，避免劫持用户 GPU。
+MESA_SIDECAR_DLLS = frozenset({"opengl32.dll", "opengl32sw.dll"})
+
+
+def is_mesa_sidecar_dll(name: str) -> bool:
+    return name.lower() in MESA_SIDECAR_DLLS
+
+
 def is_system_dll(name: str) -> bool:
     lowered = name.lower()
-    if lowered in SYSTEM_DLLS:
+    if lowered in SYSTEM_DLLS or is_mesa_sidecar_dll(lowered):
         return True
     return lowered.startswith("api-ms-win-") or lowered.startswith("ext-ms-")
 
@@ -596,6 +605,8 @@ def write_observe(vcpkg_bin: Path, lines: list[str]) -> None:
 
 def system_basis(name: str) -> str:
     lowered = name.lower()
+    if is_mesa_sidecar_dll(lowered):
+        return "Mesa 旁路 / OpenGL ICD（opengl32.dll 或 opengl32sw.dll），绿色版不复制，避免劫持用户 GPU"
     if lowered in SYSTEM_DLLS:
         return "SYSTEM_DLLS 精确匹配，不查找磁盘，不复制"
     if lowered.startswith("api-ms-win-") or lowered.startswith("ext-ms-"):
@@ -730,7 +741,11 @@ def collect_dependencies(app_dir: Path, vcpkg_bin: Path, dumpbin: Path) -> set[s
         print(f"vcpkg bin 不存在：{vcpkg_bin}", file=sys.stderr)
         finish_observe(vcpkg_bin, [], [], [], [], "not-started")
         return None
-    queue = [path for path in app_dir.rglob("*") if path.suffix.lower() in {".exe", ".dll"}]
+    queue = [
+        path
+        for path in app_dir.rglob("*")
+        if path.suffix.lower() in {".exe", ".dll"} and not is_mesa_sidecar_dll(path.name)
+    ]
     seen: set[Path] = set()
     needed_vc: set[str] = set()
     missing: list[str] = []
@@ -1083,13 +1098,23 @@ def main() -> int:
             newline="\n",
         )
 
+    # 暂存目录里即使留下 CI/本机 Mesa 旁路，也不能打进用户 zip。
+    for path in list(app_dir.rglob("*")):
+        if path.is_file() and is_mesa_sidecar_dll(path.name):
+            print(f"跳过 Mesa 旁路，不打进绿色版：{path}", file=sys.stderr)
+            path.unlink()
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.output.exists():
         args.output.unlink()
     with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(app_dir.rglob("*")):
-            if path.is_file():
-                archive.write(path, path.relative_to(args.prefix).as_posix())
+            if not path.is_file():
+                continue
+            if is_mesa_sidecar_dll(path.name):
+                print(f"拒绝把 Mesa 旁路写入 zip：{path}", file=sys.stderr)
+                continue
+            archive.write(path, path.relative_to(args.prefix).as_posix())
     print(f"已写入 {args.output}")
     if checkout_sha is not None and checkout_tree is not None:
         try:

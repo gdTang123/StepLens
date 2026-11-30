@@ -30,6 +30,7 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -908,7 +909,24 @@ void MainWindow::saveModelShots() {
             modelError.write(view.isNull() ? "grabView empty" : "model.png not saved");
         }
     }
-    const ViewerWidget::ViewDump frame = m_viewer->renderOffscreen(1, false);
+    ViewerWidget::ViewDump frame;
+    constexpr int kOffscreenRetries = 40;
+    for (int attempt = 0; attempt < kOffscreenRetries; ++attempt) {
+        m_viewer->update();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        if (m_viewer->showingModel()) {
+            m_viewer->redraw();
+        }
+        frame = m_viewer->renderOffscreen(1, false);
+        if (frame.error.isEmpty() && !frame.image.isNull() && frame.image.width() >= 2 &&
+            frame.image.height() >= 2) {
+            break;
+        }
+        // 只对「还不能离屏导出」（initializeGL 未就绪）重试；其它错误立即停下。
+        if (!frame.error.contains(QStringLiteral("还不能离屏导出"))) {
+            break;
+        }
+    }
     const QString framePath = QDir(m_dumpDir).filePath(QStringLiteral("framebuffer.png"));
     QString frameNote = QStringLiteral("ok");
     if (!frame.error.isEmpty() || frame.image.isNull() || frame.image.width() < 2 ||

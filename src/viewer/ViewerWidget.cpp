@@ -104,6 +104,14 @@ namespace {
 constexpr int kFrameIntervalMs = 16;
 
 #if !STEPLENS_USE_WNT_WINDOW
+bool useSoftwareOpenGlBackend() {
+    const QByteArray steplensSoftwareGl = qgetenv("STEPLENS_SOFTWARE_GL");
+    const QByteArray qtOpengl = qgetenv("QT_OPENGL");
+    const QByteArray qtOpenglDllLower = qgetenv("QT_OPENGL_DLL").toLower();
+    return steplensSoftwareGl == "1" || qtOpengl.compare("software", Qt::CaseInsensitive) == 0 ||
+           qtOpenglDllLower.contains("opengl32sw") || qtOpenglDllLower.contains("llvmpipe");
+}
+
 // 目录由 STEPLENS_GL_INIT_TRACE 给出。每个进程写 gl-init-<pid>.txt。
 // 只读已经 current 的状态。没有 current 就记无 current，不调用会建立 current 的接口。
 void traceGlInit(const QOpenGLWidget& widget, const char* site) {
@@ -590,8 +598,14 @@ ViewerWidget::ViewerWidget(QWidget* parent)
     QSurfaceFormat format;
     format.setDepthBufferSize(24);
     format.setStencilBufferSize(8);
-    format.setVersion(3, 3);
-    format.setProfile(QSurfaceFormat::CoreProfile);
+    // CI/软件渲染（QT_OPENGL=software 或 opengl32sw）只有 Mesa 3.0；不要强行 3.3 Core。
+    if (useSoftwareOpenGlBackend()) {
+        format.setVersion(3, 0);
+        format.setProfile(QSurfaceFormat::CompatibilityProfile);
+    } else {
+        format.setVersion(3, 3);
+        format.setProfile(QSurfaceFormat::CoreProfile);
+    }
     setFormat(format);
     setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
 #endif
@@ -922,6 +936,24 @@ void ViewerWidget::writeFrameGuardObserve(bool viewNull, bool viewerNull, bool p
     body += QStringLiteral("gl_init=%1\n").arg(initText);
     body += QStringLiteral("gl_init_phase=%1\n").arg(m_state->glInitPhase);
     body += QStringLiteral("gl_init_error=%1\n").arg(error);
+#if defined(_WIN32)
+    // 旁证：只读已加载模块，禁止 LoadLibrary 去加载 opengl32sw。不据此放行空帧。
+    {
+        QString opengl32Module = QStringLiteral("未加载");
+        if (const HMODULE opengl32 = GetModuleHandleW(L"opengl32.dll")) {
+            wchar_t pathBuffer[MAX_PATH] = {};
+            const DWORD pathLength = GetModuleFileNameW(opengl32, pathBuffer, MAX_PATH);
+            if (pathLength > 0 && pathLength < MAX_PATH) {
+                opengl32Module = QString::fromWCharArray(pathBuffer, static_cast<int>(pathLength));
+            } else {
+                opengl32Module = QStringLiteral("loaded-path-unavailable");
+            }
+        }
+        const int opengl32swLoaded = GetModuleHandleW(L"opengl32sw.dll") != nullptr ? 1 : 0;
+        body += QStringLiteral("opengl32_module=%1\n").arg(opengl32Module);
+        body += QStringLiteral("opengl32sw_loaded=%1\n").arg(opengl32swLoaded);
+    }
+#endif
     body += QStringLiteral("limit=只记录 initializeGL 里已有的那一次 OpenGl_Context::Init。没有再次调用 "
                            "Init、makeCurrent、渲染或清除 GL "
                            "错误。phase 0 且 gl_init 为未执行表示调用还没发生。camera_null "
@@ -1299,10 +1331,13 @@ void ViewerWidget::initializeGL() {
         if (m_state->view.IsNull()) {
             return;
         }
+        // 软件 OpenGL 路径下仍显式 makeCurrent，再交给 OpenGl_Context::Init。
+        // Mesa 3.0 Compatibility：Init(false)。桌面路径仍要 Core（Init(true)）。
+        makeCurrent();
         bindContextCleanup();
         Handle(OpenGl_Context) gl = new OpenGl_Context();
         m_state->glInitPhase = 1;
-        const auto initCode = gl->Init(true);
+        const auto initCode = gl->Init(!useSoftwareOpenGlBackend());
         m_state->glInitPhase = 2;
         if (!initCode) {
             m_state->glInitObserved = State::GlInitObserved::ReturnedFalse;
