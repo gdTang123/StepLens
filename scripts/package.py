@@ -2,8 +2,10 @@
 """把 cmake --install 的结果打成绿色版 zip。
 
 Qt 运行时仍用 windeployqt。OCCT、FreeType 以及 dumpbin 列出的 DLL 只从
---vcpkg-bin 复制。VC++ 运行库只从本机 Visual Studio 的官方再发行目录复制，
-目录版本可以新于工具集，但不能更旧；文件还必须出现在该目录的 Redist.txt 里。
+--vcpkg-bin 复制。VC++ 运行库只从本机 Visual Studio 的官方再发行目录复制：
+优先环境变量 VCToolsRedistDir（允许目录补丁号与工具集不同），否则在
+VC\\Redist\\MSVC 中选不旧于工具集的官方目录。必须有官方 CRT 与官方 Redist.txt
+（同层或安装树内 Licenses）；现代短指针 Redist.txt 仍要打进 zip。
 不从 System32 复制，也不从网络下载 DLL。缺目录或 Redist.txt 时失败。
 """
 
@@ -378,15 +380,96 @@ def toolset_from_dumpbin(dumpbin: Path) -> tuple[str, tuple[int, ...] | None]:
     return "", None
 
 
-def append_redist(found: list[tuple[Path, Path, str]], version_dir: Path) -> None:
+def path_under(child: Path, root: Path) -> bool:
+    try:
+        child.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def find_crt_subdir(version_dir: Path) -> Path | None:
+    x64 = version_dir / "x64"
+    if not x64.is_dir():
+        return None
+    preferred = x64 / "Microsoft.VC143.CRT"
+    candidates = [preferred] if preferred.is_dir() else []
+    candidates.extend(sorted(path for path in x64.glob("Microsoft.VC14*.CRT") if path.is_dir()))
+    seen: set[Path] = set()
+    for crt in candidates:
+        resolved = crt.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if "debug_nonredist" in {part.lower() for part in crt.parts}:
+            continue
+        return crt
+    return None
+
+
+def find_official_redist_txt(version_dir: Path, install: Path | None) -> Path | None:
+    same = version_dir / "Redist.txt"
+    if same.is_file():
+        return same
+    install_root = install.resolve() if install is not None else None
+    current = version_dir.resolve()
+    for parent in [current, *current.parents]:
+        if install_root is not None and not path_under(parent, install_root):
+            break
+        candidate = parent / "Redist.txt"
+        if candidate.is_file():
+            return candidate
+        licenses = parent / "Licenses"
+        if licenses.is_dir():
+            hits = sorted(path for path in licenses.rglob("Redist.txt") if path.is_file())
+            if hits:
+                return hits[0]
+        if install_root is not None and parent == install_root:
+            break
+    if install is not None:
+        licenses = install / "Licenses"
+        if licenses.is_dir():
+            hits = sorted(path for path in licenses.rglob("Redist.txt") if path.is_file())
+            if hits:
+                return hits[0]
+    return None
+
+
+def resolve_redist_from_version_dir(
+    version_dir: Path, install: Path | None
+) -> tuple[Path, Path, str] | None:
     if not version_dir.is_dir():
-        return
-    crt = version_dir / "x64" / "Microsoft.VC143.CRT"
-    redist_txt = version_dir / "Redist.txt"
-    if "debug_nonredist" in {part.lower() for part in crt.parts}:
-        return
-    if crt.is_dir() and redist_txt.is_file():
-        found.append((crt, redist_txt, version_dir.name))
+        return None
+    crt = find_crt_subdir(version_dir)
+    if crt is None:
+        return None
+    redist_txt = find_official_redist_txt(version_dir, install)
+    if redist_txt is None:
+        return None
+    return crt, redist_txt, version_dir.name
+
+
+def redist_names(redist_txt: Path) -> set[str]:
+    names: set[str] = set()
+    for line in redist_txt.read_text(encoding="utf-8", errors="replace").splitlines():
+        token = line.strip().strip('"')
+        if not token or token.startswith(("#", ";", "[")):
+            continue
+        filename = Path(token).name
+        if filename.lower().endswith(".dll"):
+            names.add(filename.lower())
+    return names
+
+
+def is_short_pointer_redist(redist_txt: Path) -> bool:
+    if redist_names(redist_txt):
+        return False
+    try:
+        text = redist_txt.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    lowered = text.lower()
+    return "aka.ms" in lowered or "redistribut" in lowered
 
 
 def find_redist(explicit: Path | None, dumpbin: Path) -> tuple[Path, Path, str, str] | None:
@@ -396,20 +479,16 @@ def find_redist(explicit: Path | None, dumpbin: Path) -> tuple[Path, Path, str, 
         if "debug_nonredist" in {part.lower() for part in crt.parts}:
             print(f"拒绝调试运行库目录 {crt}", file=sys.stderr)
             return None
-        redist_txt = None
-        label = crt.parent.name
-        for parent in [crt, *crt.parents]:
-            candidate = parent / "Redist.txt"
-            if candidate.is_file():
-                redist_txt = candidate
-                label = parent.name
-                break
-            if parent.name.lower() == "msvc":
-                break
-        if redist_txt is None:
-            print(f"{crt} 向上找不到 Redist.txt，不能确认这些 DLL 允许再分发", file=sys.stderr)
+        if not crt.is_dir():
+            print(f"再发行 CRT 目录不存在：{crt}", file=sys.stderr)
             return None
-        return crt, redist_txt, label, tool_label
+        version_dir = crt.parent.parent if crt.parent.name.lower() == "x64" else crt.parent
+        install = vs_install_path()
+        redist_txt = find_official_redist_txt(version_dir, install)
+        if redist_txt is None:
+            print(f"{crt} 在 VS 安装树内找不到官方 Redist.txt，不能确认这些 DLL 允许再分发", file=sys.stderr)
+            return None
+        return crt, redist_txt, version_dir.name, tool_label
 
     if tool_key is None:
         print(
@@ -422,17 +501,40 @@ def find_redist(explicit: Path | None, dumpbin: Path) -> tuple[Path, Path, str, 
     if install is None:
         print("没有找到带 VC 工具的 Visual Studio，不能定位官方再发行目录", file=sys.stderr)
         return None
+
+    tools_redist = os.environ.get("VCToolsRedistDir", "").strip()
+    if tools_redist:
+        version_dir = Path(tools_redist)
+        if version_dir.is_dir() and path_under(version_dir, install):
+            resolved = resolve_redist_from_version_dir(version_dir, install)
+            if resolved is not None:
+                crt, redist_txt, label = resolved
+                return crt, redist_txt, label, tool_label
+            crt_only = find_crt_subdir(version_dir)
+            if crt_only is not None:
+                print(
+                    f"VCToolsRedistDir={version_dir} 有官方 CRT，但在 VS 安装树内找不到官方 Redist.txt。"
+                    "不从系统目录复制，也不下载 DLL。",
+                    file=sys.stderr,
+                )
+                return None
+            print(
+                f"VCToolsRedistDir={version_dir} 没有可用的 x64\\Microsoft.VC14*.CRT（已排除 debug_nonredist）。"
+                "不从系统目录复制，也不下载 DLL。",
+                file=sys.stderr,
+            )
+            return None
+
     found: list[tuple[Path, Path, str]] = []
     redist_root = install / "VC" / "Redist" / "MSVC"
     if redist_root.is_dir():
         for version_dir in redist_root.iterdir():
-            append_redist(found, version_dir)
-    tools_redist = os.environ.get("VCToolsRedistDir")
-    if tools_redist:
-        append_redist(found, Path(tools_redist))
+            resolved = resolve_redist_from_version_dir(version_dir, install)
+            if resolved is not None:
+                found.append(resolved)
     if not found:
         print(
-            f"工具集版本是 {tool_label}，在 {redist_root} 没有带 x64\\Microsoft.VC143.CRT 和 Redist.txt 的目录。"
+            f"工具集版本是 {tool_label}，在 {redist_root} 没有带官方 CRT 与 Redist.txt 的目录。"
             "不从系统目录复制，也不下载 DLL。",
             file=sys.stderr,
         )
@@ -450,6 +552,7 @@ def find_redist(explicit: Path | None, dumpbin: Path) -> tuple[Path, Path, str, 
         _, crt, redist_txt, label = dotted[-1]
         return crt, redist_txt, label, tool_label
     if named:
+
         def named_rank(label: str) -> tuple[int, int | str]:
             lowered = label.lower()
             if lowered.startswith("v") and lowered[1:].isdigit():
@@ -461,23 +564,11 @@ def find_redist(explicit: Path | None, dumpbin: Path) -> tuple[Path, Path, str, 
         return crt, redist_txt, label, tool_label
     older = ", ".join(sorted(label for _, _, label in found))
     print(
-        f"工具集版本是 {tool_label}。微软只支持相同或更新的再发行文件，找到的目录都更旧：{older}。"
-        "不下载更新的 DLL，也不从系统目录复制。",
+        f"工具集版本是 {tool_label}。未设置可用的 VCToolsRedistDir，扫描到的目录都更旧：{older}。"
+        "优先使用官方 VCToolsRedistDir（允许补丁号不同）。不下载更新的 DLL，也不从系统目录复制。",
         file=sys.stderr,
     )
     return None
-
-
-def redist_names(redist_txt: Path) -> set[str]:
-    names: set[str] = set()
-    for line in redist_txt.read_text(encoding="utf-8", errors="replace").splitlines():
-        token = line.strip().strip('"')
-        if not token or token.startswith(("#", ";", "[")):
-            continue
-        filename = Path(token).name
-        if filename.lower().endswith(".dll"):
-            names.add(filename.lower())
-    return names
 
 
 def dependents_of(dumpbin: Path, binary: Path) -> list[str] | None:
@@ -805,12 +896,13 @@ def copy_vc_runtime(app_dir: Path, needed: set[str], explicit: Path | None, dump
         return False
     crt, redist_txt, redist_label, tool_label = located
     allowed = redist_names(redist_txt)
-    if not allowed:
-        print(f"{redist_txt} 没有列出 DLL，不能判断哪些文件允许再分发", file=sys.stderr)
+    short_pointer = not allowed and is_short_pointer_redist(redist_txt)
+    if not allowed and not short_pointer:
+        print(f"{redist_txt} 没有列出 DLL，也不是官方短指针说明，不能判断哪些文件允许再分发", file=sys.stderr)
         return False
     copied: list[str] = []
     for name in sorted(needed):
-        if name.lower() not in allowed:
+        if allowed and name.lower() not in allowed:
             print(f"{redist_txt} 没有点名 {name}，不从系统目录拿它", file=sys.stderr)
             return False
         source = crt / name
@@ -823,15 +915,24 @@ def copy_vc_runtime(app_dir: Path, needed: set[str], explicit: Path | None, dump
     licenses.mkdir(parents=True, exist_ok=True)
     shutil.copy2(redist_txt, licenses / "MSVC-Redist.txt")
     tool_text = tool_label or "未从 dumpbin 路径读到"
+    tools_redist = os.environ.get("VCToolsRedistDir", "").strip()
+    list_mode = (
+        "官方 Redist.txt 为短指针（不点名 DLL），仅从 VCToolsRedistDir/官方 CRT 复制 needed 中实际存在的文件"
+        if short_pointer
+        else "仅复制官方 Redist.txt 点名且位于官方 CRT 中的 needed 文件"
+    )
     (licenses / "MSVC-Redist-来源.txt").write_text(
         "这是打包时读到的来源，不是仓库里自写的许可证，也不是法律审查结论。\n"
         f"工具集目录版本: {tool_text}\n"
+        f"VCToolsRedistDir: {tools_redist or '（未设置）'}\n"
         f"再发行目录名: {redist_label}\n"
         f"DLL 目录: {crt}\n"
         f"Redist.txt: {redist_txt}\n"
         "复制的文件: " + ", ".join(copied) + "\n"
+        f"名单模式: {list_mode}\n"
         "规则: https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute\n"
-        "目录补丁号不必与工具集相同。只使用相同或更新的官方再发行目录；没有 Redist.txt 点名的文件不复制。\n",
+        "优先官方 VCToolsRedistDir，允许其目录补丁号与工具集不同；"
+        "未设置时再选相同或更新的官方再发行目录。禁止系统目录与联网下载。\n",
         encoding="utf-8",
     )
     return True
