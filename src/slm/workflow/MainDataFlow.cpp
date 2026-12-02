@@ -1,11 +1,13 @@
 #include "slm/workflow/MainDataFlow.h"
 
 #include "slm/common/ProcessWindow.h"
+#include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPackTypes.h"
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
 #include <sstream>
+#include <vector>
 
 namespace steplens::slm::workflow {
 namespace {
@@ -180,11 +182,17 @@ void MainDataFlow::prepareTaskPackRoles() {
     // 面接触：支撑顶 = 零件底，不构成 AABB 体积交叉。
     m_pack.setRoleBox(export_::TaskPackRole::Support, supportWorld);
 
-    layout::WorldAabbMm comp = partWorld;
-    const double dx = partWorld.sizeX() + 10.0;
-    comp.min.x += dx;
-    comp.max.x += dx;
-    m_pack.setRoleBox(export_::TaskPackRole::Compensation, comp);
+    // 补偿角色：取反点集放样网格（变形局部坐标），不是同外形平移 AABB 占位盒。
+    const deform::CompensationBody body = m_deform.makeCompensationFromRelease();
+    std::vector<export_::StlVec3Mm> centerline;
+    centerline.reserve(body.points.size());
+    for (const deform::Vec3Mm& p : body.points) {
+        centerline.push_back({p.x, p.y, p.z});
+    }
+    const std::vector<export_::StlTriangle> tris = export_::loftTopCenterlinePrism(centerline, m_partSy);
+    const layout::WorldAabbMm compAabb = export_::aabbOfTriangles(tris);
+    const std::vector<std::uint8_t> compStl = export_::writeAsciiTriangleMeshStl("compensation", tris);
+    m_pack.setRoleMeshStl(export_::TaskPackRole::Compensation, compAabb, compStl);
 }
 
 bool MainDataFlow::runSliceAndPack() {
@@ -326,7 +334,17 @@ SaveOutcome MainDataFlow::saveTaskPackDirectory(const TaskSession& session,
         outcome.reason = SaveRejectReason::IoFailure;
         return outcome;
     }
-    return m_pack.saveCheckedPackDirectory(session, directory);
+    outcome = m_pack.saveCheckedPackDirectory(session, directory);
+    if (outcome.reason != SaveRejectReason::Ok) {
+        return outcome;
+    }
+    // 并列落盘 deform 记录（取反点/应变/工艺窗口待写入）；不得覆盖客户原件。
+    const SaveOutcome record =
+        m_deform.saveCompensationAndRecordAs(session, directory / "deform-compensation-record.txt");
+    if (record.reason != SaveRejectReason::Ok) {
+        return record;
+    }
+    return outcome;
 }
 
 } // namespace steplens::slm::workflow

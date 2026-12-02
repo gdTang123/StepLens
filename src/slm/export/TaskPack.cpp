@@ -110,6 +110,16 @@ void TaskPack::setRoleBox(TaskPackRole role, layout::WorldAabbMm worldBox) {
     RoleMeshBox& slot = mutableRole(role);
     slot.role = role;
     slot.box = std::move(worldBox);
+    slot.stlBytes.clear();
+    slot.present = true;
+}
+
+void TaskPack::setRoleMeshStl(TaskPackRole role, layout::WorldAabbMm envelopeAabb,
+                              std::vector<std::uint8_t> asciiStlBytes) {
+    RoleMeshBox& slot = mutableRole(role);
+    slot.role = role;
+    slot.box = std::move(envelopeAabb);
+    slot.stlBytes = std::move(asciiStlBytes);
     slot.present = true;
 }
 
@@ -229,9 +239,13 @@ SaveOutcome TaskPack::saveCheckedPackDirectory(const TaskSession& session,
         return outcome;
     }
 
-    const auto partBytes = writeAsciiBoxStl("part-compensated", m_part.box);
-    const auto supportBytes = writeAsciiBoxStl("support", m_support.box);
-    const auto compensationBytes = writeAsciiBoxStl("compensation", m_compensation.box);
+    const auto partBytes =
+        m_part.hasCustomStl() ? m_part.stlBytes : writeAsciiBoxStl("part-compensated", m_part.box);
+    const auto supportBytes =
+        m_support.hasCustomStl() ? m_support.stlBytes : writeAsciiBoxStl("support", m_support.box);
+    const auto compensationBytes = m_compensation.hasCustomStl()
+                                       ? m_compensation.stlBytes
+                                       : writeAsciiBoxStl("compensation", m_compensation.box);
     const auto manifestBytes = serializeManifest(session);
 
     // 写出前再次确认原件未变。

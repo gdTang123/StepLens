@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace steplens::slm::export_ {
 
@@ -22,19 +23,23 @@ enum class TaskPackRole : std::uint8_t {
         return "support";
     case TaskPackRole::Compensation:
         return "compensation";
-    default: {
-        const TaskPackRole exhausted = role;
-        (void)exhausted;
-        return "unknown";
     }
-    }
+    const TaskPackRole exhausted = role;
+    (void)exhausted;
+    return "unknown";
 }
 
-// 合成盒体角色网格（世界坐标包围盒）。第一期不冒称真实 STEP。
+// 角色网格：默认由 AABB 合成盒体写出；亦可挂已生成的 ASCII STL 字节（补偿体等）。
+// box 始终用于包络/干涉检查。第一期不冒称真实 STEP。
 struct RoleMeshBox {
     TaskPackRole role = TaskPackRole::PartCompensated;
     layout::WorldAabbMm box;
+    std::vector<std::uint8_t> stlBytes; // 非空则写出该网格，不再 writeAsciiBoxStl
     bool present = false;
+
+    [[nodiscard]] bool hasCustomStl() const noexcept {
+        return !stlBytes.empty();
+    }
 };
 
 enum class TaskPackCheckStatus : std::uint8_t {

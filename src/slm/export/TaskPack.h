@@ -17,6 +17,9 @@ public:
     void clear();
 
     void setRoleBox(TaskPackRole role, layout::WorldAabbMm worldBox);
+    // 为角色挂已生成的 ASCII STL 字节；envelopeAabb 仅用于包络/干涉检查。
+    void setRoleMeshStl(TaskPackRole role, layout::WorldAabbMm envelopeAabb,
+                        std::vector<std::uint8_t> asciiStlBytes);
     [[nodiscard]] const RoleMeshBox* role(TaskPackRole role) const noexcept;
 
     [[nodiscard]] TaskPackCheckResult check() const;
