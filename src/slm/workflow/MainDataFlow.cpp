@@ -1,0 +1,350 @@
+#include "slm/workflow/MainDataFlow.h"
+
+#include "slm/common/ProcessWindow.h"
+#include "slm/export/AsciiStlWriter.h"
+#include "slm/export/TaskPackTypes.h"
+#include "slm/layout/LayoutTypes.h"
+#include "slm/support/SupportTypes.h"
+
+#include <sstream>
+#include <vector>
+
+namespace steplens::slm::workflow {
+namespace {
+
+const char* stageName(FlowStage stage) {
+    switch (stage) {
+    case FlowStage::FirstLayout:
+        return "first-layout";
+    case FlowStage::FirstSupport:
+        return "first-support";
+    case FlowStage::DeformBuild:
+        return "deform-build";
+    case FlowStage::DeformRelease:
+        return "deform-release-separate";
+    case FlowStage::CompensationInvert:
+        return "compensation-invert";
+    case FlowStage::SecondLayoutSupportCheck:
+        return "second-layout-support-check";
+    case FlowStage::SecondEditableAdjust:
+        return "second-editable-adjust-not-full-auto-regen";
+    case FlowStage::SlicePreview:
+        return "slice-preview";
+    case FlowStage::TaskPackReady:
+        return "task-pack-ready";
+    }
+    return "unknown";
+}
+
+} // namespace
+
+void MainDataFlow::reset() {
+    m_layout1.clear();
+    m_support1.clear();
+    m_layout2.clear();
+    m_support2.clear();
+    m_slice.clear();
+    m_pack.clear();
+    m_records.clear();
+    m_releaseWasSeparate = false;
+    m_uniformScaleInDelivery = false;
+    m_mayExport = false;
+    m_secondPassOk = false;
+    m_forceSecondEnvelopeFail = false;
+    m_forceSecondInterference = false;
+    m_forceSliceEmpty = false;
+}
+
+void MainDataFlow::configureDefaultSyntheticFixture() {
+    m_partSx = 40.0;
+    m_partSy = 4.0;
+    m_partSz = 4.0;
+    m_partTz = 5.0;
+}
+
+void MainDataFlow::setSecondPassEnvelopeOverflowForTest(bool enabled) {
+    m_forceSecondEnvelopeFail = enabled;
+}
+
+void MainDataFlow::setSecondPassInterferenceForTest(bool enabled) {
+    m_forceSecondInterference = enabled;
+}
+
+void MainDataFlow::setSliceEmptyLayerForTest(bool enabled) {
+    m_forceSliceEmpty = enabled;
+}
+
+void MainDataFlow::record(FlowStage stage, bool ok, std::string note) {
+    FlowStepRecord r;
+    r.stage = stage;
+    r.ok = ok;
+    r.note = std::move(note);
+    m_records.push_back(std::move(r));
+}
+
+const std::vector<FlowStepRecord>& MainDataFlow::records() const noexcept {
+    return m_records;
+}
+
+bool MainDataFlow::releaseWasSeparateStep() const noexcept {
+    return m_releaseWasSeparate;
+}
+
+bool MainDataFlow::uniformScaleEnteredDelivery() const noexcept {
+    return m_uniformScaleInDelivery;
+}
+
+bool MainDataFlow::mayExport() const noexcept {
+    return m_mayExport;
+}
+
+bool MainDataFlow::hasStage(FlowStage stage, bool requireOk) const noexcept {
+    for (const FlowStepRecord& r : m_records) {
+        if (r.stage == stage) {
+            return requireOk ? r.ok : true;
+        }
+    }
+    return false;
+}
+
+layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
+    layout::PlacedPart part;
+    part.id = "first-pass-fixture";
+    part.localBox = layout::makeBoxFromOrigin(m_partSx, m_partSy, m_partSz);
+    part.pose.translation = {10.0, 10.0, m_partTz};
+    part.pose.yawRadians = 0.0;
+    return part;
+}
+
+layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
+    layout::PlacedPart part = makeFirstPassPart();
+    part.id = "second-pass-compensated";
+    if (m_forceSecondEnvelopeFail) {
+        // 顶满成形缸 Z=420，第二遍包络应失败。
+        part.localBox = layout::makeBoxFromOrigin(10.0, 10.0, 420.0);
+        part.pose.translation = {10.0, 10.0, 0.0};
+    }
+    return part;
+}
+
+bool MainDataFlow::runSecondPassChecks() {
+    m_layout2.clear();
+    m_support2.clear();
+    const layout::PlacedPart second = makeSecondPassPart();
+    m_layout2.placePart(second);
+    const auto layoutCheck = m_layout2.check();
+
+    m_support2.setFixturePart(second);
+    if (!(second.pose.translation.z > 0.0) && second.localBox.min.z + second.pose.translation.z <= 0.0) {
+        // 顶满夹具底面可能在 z=0，支撑生成可能为 0；仍以排版包络失败为主闸门。
+    } else {
+        (void)m_support2.generateEditableSupports();
+    }
+
+    if (m_forceSecondInterference && m_support2.supportCount() > 0) {
+        const std::string id = m_support2.supports().front().id;
+        layout::RigidPoseMm pose = m_support2.supports().front().pose;
+        // 明显穿入零件（超出附着带）。
+        (void)m_support2.setGeometry(id, layout::makeBoxFromOrigin(16.0, 4.0, m_partTz + 20.0), pose);
+    }
+
+    const auto supportCheck = m_support2.check();
+    // 第二遍：包络/干涉检查 + 可编辑调整入口；超包络或明显干涉不得导出。
+    // 不作全自动重生成。顶满时支撑可能为空集合，仍视为未通过。
+    const bool layoutOk = layoutCheck.mayExport();
+    const bool supportOk = supportCheck.mayExport();
+    const bool ok = layoutOk && supportOk;
+    std::ostringstream note;
+    note << "layout=" << (layoutOk ? "pass" : "fail") << "; support=" << (supportOk ? "pass" : "fail")
+         << "; editable-adjust-available;not-full-auto-regen";
+    record(FlowStage::SecondLayoutSupportCheck, ok, note.str());
+    m_secondPassOk = ok;
+    return ok;
+}
+
+void MainDataFlow::prepareTaskPackRoles() {
+    m_pack.clear();
+    const layout::PlacedPart second = makeSecondPassPart();
+    const layout::WorldAabbMm partWorld = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
+    m_pack.setRoleBox(export_::TaskPackRole::PartCompensated, partWorld);
+
+    layout::WorldAabbMm supportWorld = partWorld;
+    supportWorld.max.z = partWorld.min.z;
+    supportWorld.min.z = 0.0;
+    if (!(supportWorld.max.z > supportWorld.min.z)) {
+        supportWorld.min.z = 0.0;
+        supportWorld.max.z = 1.0;
+        supportWorld.min.x = partWorld.min.x;
+        supportWorld.max.x = partWorld.max.x;
+        supportWorld.min.y = partWorld.min.y;
+        supportWorld.max.y = partWorld.max.y;
+    }
+    // 面接触：支撑顶 = 零件底，不构成 AABB 体积交叉。
+    m_pack.setRoleBox(export_::TaskPackRole::Support, supportWorld);
+
+    // 补偿角色：取反点集放样网格（变形局部坐标），不是同外形平移 AABB 占位盒。
+    const deform::CompensationBody body = m_deform.makeCompensationFromRelease();
+    std::vector<export_::StlVec3Mm> centerline;
+    centerline.reserve(body.points.size());
+    for (const deform::Vec3Mm& p : body.points) {
+        centerline.push_back({p.x, p.y, p.z});
+    }
+    const std::vector<export_::StlTriangle> tris = export_::loftTopCenterlinePrism(centerline, m_partSy);
+    const layout::WorldAabbMm compAabb = export_::aabbOfTriangles(tris);
+    const std::vector<std::uint8_t> compStl = export_::writeAsciiTriangleMeshStl("compensation", tris);
+    m_pack.setRoleMeshStl(export_::TaskPackRole::Compensation, compAabb, compStl);
+}
+
+bool MainDataFlow::runSliceAndPack() {
+    m_slice.clear();
+    if (m_forceSliceEmpty) {
+        m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.0}, {30.0, 20.0, 0.12}});
+        m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.30}, {30.0, 20.0, 0.42}});
+    } else {
+        const layout::PlacedPart second = makeSecondPassPart();
+        const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
+        m_slice.addSolidPrism(world);
+    }
+    m_slice.rebuildLayers();
+    const auto sliceCheck = m_slice.check();
+    record(FlowStage::SlicePreview, sliceCheck.mayExport(),
+           sliceCheck.message + "; layer_thickness_mm=" +
+               std::to_string(ProcessWindowRecord::layerThicknessMm()) + "; not-machine-ready-slice");
+    if (!sliceCheck.mayExport()) {
+        m_mayExport = false;
+        return false;
+    }
+
+    prepareTaskPackRoles();
+    const auto packCheck = m_pack.check();
+    record(FlowStage::TaskPackReady, packCheck.mayExport(), packCheck.message);
+    m_mayExport = packCheck.mayExport();
+    return m_mayExport;
+}
+
+bool MainDataFlow::runMainPath() {
+    m_records.clear();
+    m_releaseWasSeparate = false;
+    m_uniformScaleInDelivery = false;
+    m_mayExport = false;
+    m_secondPassOk = false;
+
+    // 1) 第一遍定向/排版
+    m_layout1.clear();
+    const layout::PlacedPart first = makeFirstPassPart();
+    m_layout1.placePart(first);
+    const auto layout1 = m_layout1.check();
+    record(FlowStage::FirstLayout, layout1.mayExport(), layout1.message);
+    if (!layout1.mayExport()) {
+        return false;
+    }
+
+    // 2) 第一遍自动支撑
+    m_support1.clear();
+    m_support1.setFixturePart(first);
+    (void)m_support1.generateEditableSupports();
+    const auto support1 = m_support1.check();
+    record(FlowStage::FirstSupport, support1.mayExport(), support1.message);
+    if (!support1.mayExport()) {
+        return false;
+    }
+
+    // 3) 建造态：等效残应变 + 按层静力
+    m_deform.configureCantileverFixture(m_partSx, m_partSy, m_partSz, 10, 9);
+    m_deform.setTrialInherentStrain(deform::InherentStrain{-2.0e-3, -2.0e-3, -1.0e-3});
+    const auto build = m_deform.runBuildState();
+    const bool buildOk = build.phase == deform::SolvePhase::Build;
+    record(FlowStage::DeformBuild, buildOk, "build-state;not-release");
+    if (!buildOk) {
+        return false;
+    }
+
+    // 4) 单独释放步
+    const auto release = m_deform.runReleaseStep();
+    m_releaseWasSeparate = true;
+    const bool releaseOk = release.phase == deform::SolvePhase::Released && release.phase != build.phase;
+    record(FlowStage::DeformRelease, releaseOk, "separate-release-step;not-build-state-displacement");
+    if (!releaseOk) {
+        return false;
+    }
+
+    // 对照：均匀三轴缩放可计算，但不进入主路径交付。
+    (void)m_deform.uniformTriaxialScaleBaseline(1.001);
+    m_uniformScaleInDelivery = false;
+
+    // 5) 取反另存补偿体（内存角色；磁盘写出在任务包阶段）
+    const auto compensation = m_deform.makeCompensationFromRelease();
+    const bool compOk = !compensation.points.empty();
+    record(FlowStage::CompensationInvert, compOk, "invert-release-displacement;not-uniform-scale-delivery");
+    if (!compOk) {
+        return false;
+    }
+
+    // 6) 第二遍排版与支撑校核
+    if (!runSecondPassChecks()) {
+        m_mayExport = false;
+        return false;
+    }
+
+    // 7–8) 切片 + 任务包准备
+    return runSliceAndPack();
+}
+
+bool MainDataFlow::applySecondPassEditableAdjust() {
+    // 可编辑调整：清除测试注入的失败条件，重放第二遍校核。不是全自动重生成。
+    m_forceSecondEnvelopeFail = false;
+    m_forceSecondInterference = false;
+    const bool ok = runSecondPassChecks();
+    record(FlowStage::SecondEditableAdjust, ok, "programmable-editable-adjust;not-full-auto-regen;not-gui");
+    return ok;
+}
+
+bool MainDataFlow::continueAfterSecondPassOk() {
+    if (!m_secondPassOk) {
+        m_mayExport = false;
+        return false;
+    }
+    return runSliceAndPack();
+}
+
+std::string MainDataFlow::serializeTrace() const {
+    std::ostringstream out;
+    out << "steplens-slm-workflow-v1\n";
+    out << "status=unverified;not-machine-ready;not-build-package;not-FAR;not-CLI;not-SLC;"
+           "not-MakeStar-executable\n";
+    out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
+           "not-compensation-effect;uniform-scale-contrast-only-not-delivery\n";
+    out << "release_separate=" << (m_releaseWasSeparate ? 1 : 0) << "\n";
+    out << "uniform_scale_in_delivery=" << (m_uniformScaleInDelivery ? 1 : 0) << "\n";
+    out << "may_export=" << (m_mayExport ? 1 : 0) << "\n";
+    out << "layer_thickness_mm=" << ProcessWindowRecord::layerThicknessMm() << "\n";
+    out << "device=" << ProcessWindowRecord::device() << "\n";
+    out << "material=" << ProcessWindowRecord::material() << "\n";
+    out << "steps=" << m_records.size() << "\n";
+    for (const FlowStepRecord& r : m_records) {
+        out << "step stage=" << stageName(r.stage) << " ok=" << (r.ok ? 1 : 0) << " note=" << r.note << "\n";
+    }
+    return out.str();
+}
+
+SaveOutcome MainDataFlow::saveTaskPackDirectory(const TaskSession& session,
+                                                const std::filesystem::path& directory) const {
+    SaveOutcome outcome;
+    if (!m_mayExport) {
+        outcome.reason = SaveRejectReason::IoFailure;
+        return outcome;
+    }
+    outcome = m_pack.saveCheckedPackDirectory(session, directory);
+    if (outcome.reason != SaveRejectReason::Ok) {
+        return outcome;
+    }
+    // 并列落盘 deform 记录（取反点/应变/工艺窗口待写入）；不得覆盖客户原件。
+    const SaveOutcome record =
+        m_deform.saveCompensationAndRecordAs(session, directory / "deform-compensation-record.txt");
+    if (record.reason != SaveRejectReason::Ok) {
+        return record;
+    }
+    return outcome;
+}
+
+} // namespace steplens::slm::workflow

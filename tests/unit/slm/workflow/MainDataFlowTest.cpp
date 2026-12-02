@@ -1,0 +1,279 @@
+#include "slm/common/TaskSession.h"
+#include "slm/deform/DeformPrediction.h"
+#include "slm/deform/DeformTypes.h"
+#include "slm/workflow/MainDataFlow.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path tempDir() {
+    const auto dir = std::filesystem::temp_directory_path() / "steplens-slm-workflow";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+struct StlVertex {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+};
+
+std::vector<StlVertex> parseStlVertices(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::vector<StlVertex> verts;
+    std::string token;
+    while (in >> token) {
+        if (token != "vertex") {
+            continue;
+        }
+        StlVertex v;
+        in >> v.x >> v.y >> v.z;
+        verts.push_back(v);
+    }
+    return verts;
+}
+
+bool vertexNear(const std::vector<StlVertex>& verts, double x, double y, double z, double tol) {
+    for (const StlVertex& v : verts) {
+        if (std::abs(v.x - x) <= tol && std::abs(v.y - y) <= tol && std::abs(v.z - z) <= tol) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST(SlmMainDataFlow, SuccessfulTwoPassPathWritesTaskPackAndKeepsReleaseSeparate) {
+    const auto dir = tempDir();
+    const auto original = dir / "customer-workflow.step";
+    const auto packDir = dir / "pack-ok";
+    std::filesystem::remove_all(packDir);
+    {
+        std::ofstream out(original, std::ios::binary | std::ios::trunc);
+        out << "WORKFLOW-ORIGINAL-V1";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+    const auto checksum = session->original().checksum;
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    ASSERT_TRUE(flow.runMainPath());
+    EXPECT_TRUE(flow.mayExport());
+    EXPECT_TRUE(flow.releaseWasSeparateStep());
+    EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::DeformRelease, true));
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::CompensationInvert, true));
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::TaskPackReady, true));
+
+    const auto saved = flow.saveTaskPackDirectory(*session, packDir);
+    EXPECT_EQ(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "part-compensated.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "support.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "compensation.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "task-manifest.txt"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "deform-compensation-record.txt"));
+    EXPECT_TRUE(session->originalUnchanged());
+    EXPECT_EQ(session->original().checksum, checksum);
+}
+
+TEST(SlmMainDataFlow, CompensationStlMatchesInvertedReleasePointsNotTranslatedPlaceholder) {
+    const auto dir = tempDir();
+    const auto original = dir / "customer-comp-mesh.step";
+    const auto packDir = dir / "pack-comp-mesh";
+    std::filesystem::remove_all(packDir);
+    {
+        std::ofstream out(original, std::ios::binary | std::ios::trunc);
+        out << "WORKFLOW-COMP-MESH";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    ASSERT_TRUE(flow.runMainPath());
+    ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
+
+    // 与主路径相同夹具/应变，独立复算取反点作为证伪基准。
+    steplens::slm::deform::DeformPrediction pred;
+    pred.configureCantileverFixture(40.0, 4.0, 4.0, 10, 9);
+    pred.setTrialInherentStrain(steplens::slm::deform::InherentStrain{-2.0e-3, -2.0e-3, -1.0e-3});
+    (void)pred.runBuildState();
+    (void)pred.runReleaseStep();
+    const auto body = pred.makeCompensationFromRelease();
+    ASSERT_FALSE(body.points.empty());
+
+    const auto compVerts = parseStlVertices(packDir / "compensation.stl");
+    ASSERT_FALSE(compVerts.empty());
+    for (const steplens::slm::deform::Vec3Mm& p : body.points) {
+        EXPECT_TRUE(vertexNear(compVerts, p.x, p.y, p.z, 1e-9));
+    }
+
+    // 旧占位：partWorld 沿 X 平移 sizeX()+10。补偿顶点不得全体落在该平移盒上。
+    const auto partVerts = parseStlVertices(packDir / "part-compensated.stl");
+    ASSERT_FALSE(partVerts.empty());
+    double partMinX = partVerts.front().x;
+    double partMaxX = partVerts.front().x;
+    for (const StlVertex& v : partVerts) {
+        partMinX = std::min(partMinX, v.x);
+        partMaxX = std::max(partMaxX, v.x);
+    }
+    const double dx = (partMaxX - partMinX) + 10.0;
+    std::size_t translatedHits = 0;
+    for (const StlVertex& cv : compVerts) {
+        if (vertexNear(partVerts, cv.x - dx, cv.y, cv.z, 1e-6)) {
+            ++translatedHits;
+        }
+    }
+    EXPECT_LT(translatedHits, compVerts.size());
+
+    {
+        std::ifstream in(packDir / "deform-compensation-record.txt");
+        std::string bodyText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_NE(bodyText.find("compensation_points="), std::string::npos);
+        EXPECT_NE(bodyText.find("unverified"), std::string::npos);
+    }
+}
+
+TEST(SlmMainDataFlow, SecondPassEnvelopeFailureDoesNotExport) {
+    const auto dir = tempDir();
+    const auto blocked = dir / "pack-second-envelope-fail";
+    std::filesystem::remove_all(blocked);
+    {
+        std::ofstream out(dir / "orig-env.step", std::ios::binary | std::ios::trunc);
+        out << "WF-ENV";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(dir / "orig-env.step", "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    flow.setSecondPassEnvelopeOverflowForTest(true);
+    EXPECT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondLayoutSupportCheck, false));
+    const auto saved = flow.saveTaskPackDirectory(*session, blocked);
+    EXPECT_NE(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "part-compensated.stl"));
+}
+
+TEST(SlmMainDataFlow, SecondPassInterferenceFailureDoesNotExport) {
+    const auto dir = tempDir();
+    const auto blocked = dir / "pack-second-interference-fail";
+    std::filesystem::remove_all(blocked);
+    {
+        std::ofstream out(dir / "orig-int.step", std::ios::binary | std::ios::trunc);
+        out << "WF-INT";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(dir / "orig-int.step", "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    flow.setSecondPassInterferenceForTest(true);
+    EXPECT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+    const auto saved = flow.saveTaskPackDirectory(*session, blocked);
+    EXPECT_NE(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "task-manifest.txt"));
+}
+
+TEST(SlmMainDataFlow, SliceFailureDoesNotExport) {
+    const auto dir = tempDir();
+    const auto blocked = dir / "pack-slice-fail";
+    std::filesystem::remove_all(blocked);
+    {
+        std::ofstream out(dir / "orig-slice.step", std::ios::binary | std::ios::trunc);
+        out << "WF-SLICE";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(dir / "orig-slice.step", "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    flow.setSliceEmptyLayerForTest(true);
+    EXPECT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SlicePreview, false));
+    const auto saved = flow.saveTaskPackDirectory(*session, blocked);
+    EXPECT_NE(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "support.stl"));
+}
+
+TEST(SlmMainDataFlow, SaveRejectsOriginalPathAndKeepsChecksum) {
+    const auto dir = tempDir();
+    const auto original = dir / "customer-keep.step";
+    const auto packDir = dir / "pack-keep";
+    std::filesystem::remove_all(packDir);
+    {
+        std::ofstream out(original, std::ios::binary | std::ios::trunc);
+        out << "WORKFLOW-KEEP";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+    const auto checksum = session->original().checksum;
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    ASSERT_TRUE(flow.runMainPath());
+    EXPECT_EQ(flow.saveTaskPackDirectory(*session, original).reason,
+              steplens::slm::SaveRejectReason::TargetIsOriginalPath);
+    EXPECT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(session->originalUnchanged());
+    EXPECT_EQ(session->original().checksum, checksum);
+}
+
+TEST(SlmMainDataFlow, TraceMarksUnverifiedNonMachineReadyNonBuildFile) {
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    ASSERT_TRUE(flow.runMainPath());
+    const std::string text = flow.serializeTrace();
+    EXPECT_NE(text.find("unverified"), std::string::npos);
+    EXPECT_NE(text.find("not-machine-ready"), std::string::npos);
+    EXPECT_NE(text.find("not-build-package"), std::string::npos);
+    EXPECT_NE(text.find("not-FAR"), std::string::npos);
+    EXPECT_NE(text.find("not-CLI"), std::string::npos);
+    EXPECT_NE(text.find("not-SLC"), std::string::npos);
+    EXPECT_NE(text.find("not-MakeStar-executable"), std::string::npos);
+    EXPECT_NE(text.find("uniform_scale_in_delivery=0"), std::string::npos);
+    EXPECT_NE(text.find("release_separate=1"), std::string::npos);
+    EXPECT_NE(text.find("deform-release-separate"), std::string::npos);
+}
+
+TEST(SlmMainDataFlow, SecondPassEditableAdjustRecoversWithoutFullAutoRegen) {
+    const auto dir = tempDir();
+    const auto packDir = dir / "pack-adjust";
+    std::filesystem::remove_all(packDir);
+    {
+        std::ofstream out(dir / "orig-adj.step", std::ios::binary | std::ios::trunc);
+        out << "WF-ADJ";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(dir / "orig-adj.step", "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureDefaultSyntheticFixture();
+    flow.setSecondPassEnvelopeOverflowForTest(true);
+    ASSERT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+
+    // 可编程可编辑调整（非全自动重生成、非 GUI）后继续。
+    ASSERT_TRUE(flow.applySecondPassEditableAdjust());
+    ASSERT_TRUE(flow.continueAfterSecondPassOk());
+    EXPECT_TRUE(flow.mayExport());
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondEditableAdjust, true));
+    const std::string text = flow.serializeTrace();
+    EXPECT_NE(text.find("not-full-auto-regen"), std::string::npos);
+
+    EXPECT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "part-compensated.stl"));
+}

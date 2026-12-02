@@ -14,6 +14,7 @@ target_link_libraries(StepLens PRIVATE
     steplens::pipeline
     steplens::ui
     steplens::viewer
+    steplens::slm_ui
     Qt6::Widgets)
 target_include_directories(StepLens PRIVATE "${CMAKE_SOURCE_DIR}/src")
 # 先链 Qt，再套警告。Qt 已经注入 utf-8 / permissive / Zc:__cplusplus，这里只补 /EHsc。

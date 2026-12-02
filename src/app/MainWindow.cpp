@@ -11,6 +11,8 @@
 #include "model/DocumentRelease.h"
 #include "pipeline/LoadPipeline.h"
 #include "pipeline/SceneHost.h"
+#include "slm/ui/ProcessOverlayChannel.h"
+#include "slm/ui/SlmWorkbenchPanel.h"
 #include "ui/AssemblyTreePanel.h"
 #include "ui/LoadingOverlay.h"
 #include "ui/PropertyPanel.h"
@@ -27,6 +29,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
@@ -533,6 +536,13 @@ void MainWindow::buildMenus() {
                "缩放：滚轮，以光标为中心\n"
                "退出：Alt+F4 或文件 - 退出"));
     });
+    auto* slmMenu = menuBar()->addMenu(tr("SLM"));
+    auto* slmPanelAction = slmMenu->addAction(tr("打开参考面板（框架）..."));
+    slmPanelAction->setObjectName(QStringLiteral("actionSlmWorkbenchPanel"));
+    slmPanelAction->setToolTip(tr("打开 SLM 参考显示框架。不含排版、支撑、切片或上机能力。"));
+    slmPanelAction->setStatusTip(slmPanelAction->toolTip());
+    connect(slmPanelAction, &QAction::triggered, this, &MainWindow::showSlmWorkbenchPanel);
+
     auto* settingsMenu = menuBar()->addMenu(tr("设置"));
     auto* associate = settingsMenu->addAction(tr("文件关联"));
     associate->setCheckable(true);
@@ -599,9 +609,13 @@ void MainWindow::openPath(const QString& file) {
     if (limits.configInvalid)
         Log::info("内存比例配置异常，使用默认值继续打开文件");
     m_recentFileRecorded = false;
+    m_currentOpenPath = pathFromUtf8(file);
+    if (m_slmOverlay != nullptr) {
+        m_slmOverlay->bindOriginalPath(m_currentOpenPath);
+    }
     const auto pause =
         m_dumpDir.isEmpty() ? std::chrono::milliseconds(0) : std::chrono::milliseconds(kDumpPauseMs);
-    m_pipeline->open(pathFromUtf8(file), pause);
+    m_pipeline->open(m_currentOpenPath, pause);
     if (!m_closeWhileBusyArmed && qEnvironmentVariableIsSet("STEPLENS_CLOSE_WHILE_BUSY") &&
         !m_pipeline->isSettled()) {
         m_closeWhileBusyArmed = true;
@@ -949,6 +963,51 @@ void MainWindow::endProcessNow() {
 #else
     std::quick_exit(0);
 #endif
+}
+
+void MainWindow::attachSlmOverlayChannel() {
+    if (m_slmOverlay == nullptr) {
+        return;
+    }
+    if (m_viewer != nullptr) {
+        m_slmOverlay->attach(&m_viewer->sceneHost(), [this] {
+            if (m_viewer != nullptr) {
+                m_viewer->redraw();
+            }
+        });
+    } else if (m_nullHost != nullptr) {
+        m_slmOverlay->attach(m_nullHost.get(), [] {});
+    }
+    if (!m_currentOpenPath.empty()) {
+        m_slmOverlay->bindOriginalPath(m_currentOpenPath);
+    }
+}
+
+void MainWindow::showSlmWorkbenchPanel() {
+    if (m_slmOverlay == nullptr) {
+        m_slmOverlay = std::make_unique<slm::ui::ProcessOverlayChannel>();
+    }
+    attachSlmOverlayChannel();
+    if (m_slmDock == nullptr) {
+        m_slmPanel = new slm::ui::SlmWorkbenchPanel(m_slmOverlay.get(), this);
+        m_slmDock = new QDockWidget(slm::ui::SlmWorkbenchPanel::frameworkTitle(), this);
+        m_slmDock->setObjectName(QStringLiteral("slmWorkbenchDock"));
+        m_slmDock->setWidget(m_slmPanel);
+        addDockWidget(Qt::RightDockWidgetArea, m_slmDock);
+        connect(m_slmDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+            if (visible) {
+                attachSlmOverlayChannel();
+                return;
+            }
+            if (m_slmPanel == nullptr) {
+                return;
+            }
+            // 关闭面板：清参考层并断开叠加通道，不改磁盘上的客户原件。
+            m_slmPanel->shutdownSessionUi();
+        });
+    }
+    m_slmDock->show();
+    m_slmDock->raise();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

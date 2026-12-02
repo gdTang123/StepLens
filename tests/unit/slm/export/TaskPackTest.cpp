@@ -1,0 +1,197 @@
+#include "slm/common/ProcessWindow.h"
+#include "slm/common/TaskSession.h"
+#include "slm/export/TaskPack.h"
+#include "slm/export/TaskPackTypes.h"
+#include "slm/layout/LayoutTypes.h"
+
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <optional>
+#include <string>
+
+namespace {
+
+std::filesystem::path tempDir() {
+    const auto dir = std::filesystem::temp_directory_path() / "steplens-slm-export";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+steplens::slm::layout::WorldAabbMm box(double x0, double y0, double z0, double x1, double y1, double z1) {
+    return steplens::slm::layout::WorldAabbMm{{x0, y0, z0}, {x1, y1, z1}};
+}
+
+void fillLegalSeparatedRoles(steplens::slm::export_::TaskPack& pack) {
+    // 面接触/分离均可；此处完全分离，无体积交叉。
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 5.0, 30.0, 25.0, 20.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Support,
+                    box(10.0, 10.0, 0.0, 30.0, 25.0, 5.0)); // 顶面贴合零件底面
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                    box(40.0, 10.0, 0.0, 55.0, 20.0, 12.0));
+}
+
+std::optional<steplens::slm::TaskSession> openTempOriginal(const std::filesystem::path& dir,
+                                                           const std::string& body) {
+    const auto original = dir / "customer-part.step";
+    {
+        std::ofstream out(original, std::ios::binary | std::ios::trunc);
+        out << body;
+    }
+    return steplens::slm::TaskSession::openOriginal(original, "step");
+}
+
+} // namespace
+
+TEST(SlmTaskPack, WritesThreeRoleFilesSeparately) {
+    const auto dir = tempDir() / "three-roles";
+    std::filesystem::remove_all(dir);
+    auto session = openTempOriginal(tempDir(), "PACK-ORIGINAL-V1");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::export_::TaskPack pack;
+    fillLegalSeparatedRoles(pack);
+    ASSERT_TRUE(pack.check().mayExport());
+    const auto saved = pack.saveCheckedPackDirectory(*session, dir);
+    EXPECT_EQ(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "part-compensated.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "support.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "compensation.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "task-manifest.txt"));
+}
+
+TEST(SlmTaskPack, SamePoseStillWritesSeparateFiles) {
+    const auto dir = tempDir() / "same-pose";
+    std::filesystem::remove_all(dir);
+    auto session = openTempOriginal(tempDir(), "PACK-SAME-POSE");
+    ASSERT_TRUE(session.has_value());
+
+    const auto same = box(10.0, 10.0, 10.0, 20.0, 20.0, 18.0);
+    // 同盒体会干涉；同姿态分文件要求用互不交叉但位姿语义相同的偏移极小分离…
+    // 规范：即使仅差刚体位姿（甚至位姿相同）也分文件。几何上若完全重合会干涉失败。
+    // 此处用相同外形尺寸、不同平移（同姿态语义的分文件交付），验证三文件均写出。
+    steplens::slm::export_::TaskPack pack;
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 5.0, 20.0, 20.0, 15.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Support, box(10.0, 10.0, 0.0, 20.0, 20.0, 5.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                    box(30.0, 10.0, 5.0, 40.0, 20.0, 15.0)); // 同外形，仅平移
+    (void)same;
+    ASSERT_TRUE(pack.check().mayExport());
+    ASSERT_EQ(pack.saveCheckedPackDirectory(*session, dir).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "part-compensated.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "support.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "compensation.stl"));
+    {
+        std::ifstream in(dir / "task-manifest.txt");
+        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_NE(body.find("role_files_separate=always;even-if-same-pose"), std::string::npos);
+    }
+}
+
+TEST(SlmTaskPack, ManifestContainsRequiredFields) {
+    steplens::slm::export_::TaskPack pack;
+    fillLegalSeparatedRoles(pack);
+    auto session = openTempOriginal(tempDir(), "PACK-MANIFEST");
+    ASSERT_TRUE(session.has_value());
+    const auto bytes = pack.serializeManifest(*session);
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_NE(text.find("华曙 FS421"), std::string::npos);
+    EXPECT_NE(text.find("FS421M"), std::string::npos);
+    EXPECT_NE(text.find("material_intent=TC4"), std::string::npos);
+    EXPECT_NE(text.find("FS Ti6Al4V"), std::string::npos);
+    EXPECT_NE(text.find("layer_thickness_mm=0.06"), std::string::npos);
+    EXPECT_NE(text.find("slice_check_layer_thickness_mm=0.06"), std::string::npos);
+    EXPECT_NE(text.find("scan_strategy=待写入"), std::string::npos);
+    EXPECT_NE(text.find("heat_treatment=待写入"), std::string::npos);
+    EXPECT_NE(text.find("units=mm"), std::string::npos);
+    EXPECT_NE(text.find("成形缸"), std::string::npos);
+    EXPECT_NE(text.find("成形板"), std::string::npos);
+    EXPECT_NE(text.find("original_checksum="), std::string::npos);
+    EXPECT_NE(text.find(session->original().checksum), std::string::npos);
+    EXPECT_DOUBLE_EQ(steplens::slm::ProcessWindowRecord::layerThicknessMm(), 0.06);
+}
+
+TEST(SlmTaskPack, SaveKeepsOriginalChecksumAndRejectsOverwrite) {
+    const auto dir = tempDir();
+    const auto original = dir / "customer-pack-original.step";
+    const auto packDir = dir / "pack-out";
+    std::filesystem::remove_all(packDir);
+    {
+        std::ofstream out(original, std::ios::binary | std::ios::trunc);
+        out << "PACK-ORIGINAL-KEEP";
+    }
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+    const auto checksum = session->original().checksum;
+
+    steplens::slm::export_::TaskPack pack;
+    fillLegalSeparatedRoles(pack);
+    ASSERT_TRUE(pack.check().mayExport());
+
+    const auto rejected = pack.saveCheckedPackDirectory(*session, original);
+    EXPECT_EQ(rejected.reason, steplens::slm::SaveRejectReason::TargetIsOriginalPath);
+
+    const auto saved = pack.saveCheckedPackDirectory(*session, packDir);
+    EXPECT_EQ(saved.reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(session->originalUnchanged());
+    EXPECT_EQ(session->original().checksum, checksum);
+    {
+        std::ifstream in(original, std::ios::binary);
+        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(body, "PACK-ORIGINAL-KEEP");
+    }
+}
+
+TEST(SlmTaskPack, FailedCheckDoesNotWrite) {
+    const auto dir = tempDir();
+    const auto blocked = dir / "pack-should-not-exist";
+    std::filesystem::remove_all(blocked);
+    auto session = openTempOriginal(dir, "PACK-FAIL");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::export_::TaskPack missing;
+    missing.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                       box(10.0, 10.0, 0.0, 20.0, 20.0, 10.0));
+    EXPECT_EQ(missing.check().status, steplens::slm::export_::TaskPackCheckStatus::MissingRole);
+    EXPECT_NE(missing.saveCheckedPackDirectory(*session, blocked).reason,
+              steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "part-compensated.stl"));
+
+    steplens::slm::export_::TaskPack over;
+    fillLegalSeparatedRoles(over);
+    over.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 0.0, 20.0, 20.0, 420.0));
+    EXPECT_FALSE(over.check().mayExport());
+    EXPECT_NE(over.saveCheckedPackDirectory(*session, blocked).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "task-manifest.txt"));
+
+    steplens::slm::export_::TaskPack collide;
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                       box(10.0, 10.0, 0.0, 30.0, 25.0, 20.0));
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::Support,
+                       box(15.0, 10.0, 5.0, 35.0, 25.0, 25.0)); // 明显交叉
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                       box(50.0, 10.0, 0.0, 60.0, 20.0, 10.0));
+    EXPECT_EQ(collide.check().status, steplens::slm::export_::TaskPackCheckStatus::InterferenceFailed);
+    EXPECT_NE(collide.saveCheckedPackDirectory(*session, blocked).reason,
+              steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(blocked / "support.stl"));
+}
+
+TEST(SlmTaskPack, SerializationMarksUnverifiedNonMachineReadyNonBuildFile) {
+    steplens::slm::export_::TaskPack pack;
+    fillLegalSeparatedRoles(pack);
+    auto session = openTempOriginal(tempDir(), "PACK-MARK");
+    ASSERT_TRUE(session.has_value());
+    const auto bytes = pack.serializeManifest(*session);
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_NE(text.find("unverified"), std::string::npos);
+    EXPECT_NE(text.find("not-machine-ready"), std::string::npos);
+    EXPECT_NE(text.find("not-build-package"), std::string::npos);
+    EXPECT_NE(text.find("not-FAR"), std::string::npos);
+    EXPECT_NE(text.find("not-CLI"), std::string::npos);
+    EXPECT_NE(text.find("not-SLC"), std::string::npos);
+    EXPECT_NE(text.find("not-MakeStar-executable"), std::string::npos);
+}

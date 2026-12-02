@@ -11,6 +11,7 @@
 #include <memory>
 
 class QCloseEvent;
+class QDockWidget;
 class QDragEnterEvent;
 class QDropEvent;
 class QEvent;
@@ -27,6 +28,10 @@ namespace ui {
 class AssemblyTreePanel;
 class PropertyPanel;
 } // namespace ui
+namespace slm::ui {
+class ProcessOverlayChannel;
+class SlmWorkbenchPanel;
+} // namespace slm::ui
 
 // 主窗口。打开、取消、进度都走 LoadPipeline，界面线程只 tick，不读文件、不三角化。
 // 真实成员/子树拆除顺序由 STEPLENS_LIFECYCLE_LOG 记录；自定义析构体结束不等于整窗已拆完。
@@ -60,6 +65,8 @@ private:
     void saveOverlayShot();
     void saveModelShots();
     void endProcessNow();
+    void showSlmWorkbenchPanel();
+    void attachSlmOverlayChannel();
 
     struct WindowLifetimeTrace {
         const char* event;
@@ -79,6 +86,10 @@ private:
     LoadingOverlay* m_overlay = nullptr;
     ui::AssemblyTreePanel* m_treePanel = nullptr;
     ui::PropertyPanel* m_propertyPanel = nullptr;
+    QDockWidget* m_slmDock = nullptr;
+    slm::ui::SlmWorkbenchPanel* m_slmPanel = nullptr;
+    std::unique_ptr<slm::ui::ProcessOverlayChannel> m_slmOverlay;
+    std::filesystem::path m_currentOpenPath;
     std::shared_ptr<const model::DocumentModel> m_treeDocument;
     QLabel* m_hint = nullptr;
     QLabel* m_selectionLabel = nullptr;
