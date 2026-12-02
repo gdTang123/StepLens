@@ -1,0 +1,102 @@
+#pragma once
+
+#include "slm/common/TaskSession.h"
+#include "slm/deform/DeformPrediction.h"
+#include "slm/export/TaskPack.h"
+#include "slm/layout/LayoutPlan.h"
+#include "slm/slice/SlicePreview.h"
+#include "slm/support/SupportPlan.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace steplens::slm::workflow {
+
+enum class FlowStage : std::uint8_t {
+    FirstLayout = 0,
+    FirstSupport = 1,
+    DeformBuild = 2,
+    DeformRelease = 3, // 单独释放步，不得用建造态冒充
+    CompensationInvert = 4,
+    SecondLayoutSupportCheck = 5,
+    SecondEditableAdjust = 6, // 可编辑调整，非全自动重生成
+    SlicePreview = 7,
+    TaskPackReady = 8,
+};
+
+struct FlowStepRecord {
+    FlowStage stage = FlowStage::FirstLayout;
+    bool ok = false;
+    std::string note;
+};
+
+// 主数据流贯通编排（WP-INT）。只调各包已公布契约；成果未验证；非上机；非建造包。
+// 均匀三轴缩放只作对照，不进入主路径交付。
+class MainDataFlow {
+public:
+    void reset();
+
+    // 合成夹具默认配置（固定位姿盒体 + 悬臂预测）。
+    void configureDefaultSyntheticFixture();
+
+    // 测试闸门注入（非 GUI）。
+    void setSecondPassEnvelopeOverflowForTest(bool enabled);
+    void setSecondPassInterferenceForTest(bool enabled);
+    void setSliceEmptyLayerForTest(bool enabled);
+
+    // 按 ARCH 第 3 节顺序跑主路径；任一闸门失败返回 false，且不得导出。
+    [[nodiscard]] bool runMainPath();
+
+    // 第二遍可编辑调整后重新校核（可编程入口，非全自动重生成、非 GUI）。
+    [[nodiscard]] bool applySecondPassEditableAdjust();
+
+    // 在主路径闸门通过后继续切片与任务包准备（用于「先失败再调整」测试）。
+    [[nodiscard]] bool continueAfterSecondPassOk();
+
+    [[nodiscard]] const std::vector<FlowStepRecord>& records() const noexcept;
+    [[nodiscard]] bool releaseWasSeparateStep() const noexcept;
+    [[nodiscard]] bool uniformScaleEnteredDelivery() const noexcept;
+    [[nodiscard]] bool mayExport() const noexcept;
+    [[nodiscard]] bool hasStage(FlowStage stage, bool requireOk) const noexcept;
+
+    [[nodiscard]] std::string serializeTrace() const;
+
+    // 经会话另存任务包目录；失败不得写出目标文件，不覆盖原件。
+    [[nodiscard]] SaveOutcome saveTaskPackDirectory(const TaskSession& session,
+                                                    const std::filesystem::path& directory) const;
+
+private:
+    void record(FlowStage stage, bool ok, std::string note);
+    [[nodiscard]] layout::PlacedPart makeFirstPassPart() const;
+    [[nodiscard]] layout::PlacedPart makeSecondPassPart() const;
+    [[nodiscard]] bool runSecondPassChecks();
+    [[nodiscard]] bool runSliceAndPack();
+    void prepareTaskPackRoles();
+
+    layout::LayoutPlan m_layout1;
+    support::SupportPlan m_support1;
+    deform::DeformPrediction m_deform;
+    layout::LayoutPlan m_layout2;
+    support::SupportPlan m_support2;
+    slice::SlicePreview m_slice;
+    export_::TaskPack m_pack;
+
+    std::vector<FlowStepRecord> m_records;
+    bool m_releaseWasSeparate = false;
+    bool m_uniformScaleInDelivery = false;
+    bool m_mayExport = false;
+    bool m_secondPassOk = false;
+
+    bool m_forceSecondEnvelopeFail = false;
+    bool m_forceSecondInterference = false;
+    bool m_forceSliceEmpty = false;
+
+    double m_partSx = 40.0;
+    double m_partSy = 4.0;
+    double m_partSz = 4.0;
+    double m_partTz = 5.0;
+};
+
+} // namespace steplens::slm::workflow
