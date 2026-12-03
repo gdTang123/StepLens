@@ -54,6 +54,9 @@ struct PlacedPart {
     RigidPoseMm pose;
 };
 
+// 局部点按 RigidPoseMm（绕 Z 偏航 + 平移）变到成形板系。与 worldAabbFromLocalYaw 数学一致。
+[[nodiscard]] Vec3Mm transformLocalPointYaw(const Vec3Mm& local, const RigidPoseMm& pose);
+
 // 绕 Z 定向后的世界包围盒（毫米）。仅支持绕 Z 的人工定向。
 [[nodiscard]] WorldAabbMm worldAabbFromLocalYaw(const LocalAabbMm& local, const RigidPoseMm& pose);
 

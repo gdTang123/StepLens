@@ -2,6 +2,7 @@
 
 #include "slm/common/TaskSession.h"
 #include "slm/deform/DeformPrediction.h"
+#include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPack.h"
 #include "slm/layout/LayoutPlan.h"
 #include "slm/slice/SlicePreview.h"
@@ -71,6 +72,8 @@ private:
     void record(FlowStage stage, bool ok, std::string note);
     [[nodiscard]] layout::PlacedPart makeFirstPassPart() const;
     [[nodiscard]] layout::PlacedPart makeSecondPassPart() const;
+    // 取反点放样网格（变形局部系）。第二遍排版/任务包共用，避免仅改 id 的第一遍副本。
+    [[nodiscard]] std::vector<export_::StlTriangle> makeCompensationLoftTriangles() const;
     [[nodiscard]] bool runSecondPassChecks();
     [[nodiscard]] bool runSliceAndPack();
     void prepareTaskPackRoles();

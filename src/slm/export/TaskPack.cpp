@@ -150,8 +150,10 @@ TaskPackCheckResult TaskPack::check() const {
     }
 
     // 明显干涉：AABB 体积交叉失败。面接触（max==min）不构成 aabbsCollide，合法附着可通过。
+    // part-compensated 与 compensation 是同一几何的成形板系/零件系副本：变到成形板系后 AABB
+    // 几乎重合，二者之间的「重合」不得判为干涉失败。只校核各自对支撑，以及零件对支撑。
+    // 各角色 box 均须已是成形板系包围盒，不得拿局部补偿 AABB 与世界盒混比。
     if (layout::aabbsCollide(m_part.box, m_support.box) ||
-        layout::aabbsCollide(m_part.box, m_compensation.box) ||
         layout::aabbsCollide(m_support.box, m_compensation.box)) {
         result.status = TaskPackCheckStatus::InterferenceFailed;
         result.message = "角色之间存在明显干涉，不得导出";
@@ -179,8 +181,14 @@ std::vector<std::uint8_t> TaskPack::serializeManifest(const TaskSession& session
     out << "scan_strategy=待写入\n";
     out << "heat_treatment=待写入\n";
     out << "units=mm\n";
-    out << "coordinate_system=成形板/成形缸原点；Z 为建造方向；右手系\n";
+    out << "coordinate_system=成形板/成形缸原点；Z 为建造方向；右手系（默认；见分角色字段）\n";
+    out << "part-compensated.coordinate_system=成形板/成形缸原点；Z 为建造方向；右手系\n";
+    out << "support.coordinate_system=成形板/成形缸原点；Z 为建造方向；右手系\n";
+    out << "compensation.coordinate_system=变形局部/零件坐标系（根部 x=0，基板 "
+           "z=0）；写出与此一致，不是成形板系\n";
     out << "envelope=成形缸-FS421M-425x425x420mm；Z 不顶满\n";
+    out << "envelope_collision_frame=成形板系；compensation 以变到成形板系后的 AABB 参与校核；"
+           "同源 part-compensated/compensation 不互判干涉\n";
     const TaskPackCheckResult checked = check();
     out << "envelope_collision_verdict=" << (checked.mayExport() ? "pass" : "fail") << "\n";
     out << "envelope_collision_message=" << checked.message << "\n";

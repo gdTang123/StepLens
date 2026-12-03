@@ -102,6 +102,28 @@ TEST(SlmAsciiStlWriter, ArbitraryAabbBoxHasTwelveOutwardUnitNormals) {
     }
 }
 
+TEST(SlmAsciiStlWriter, TransformTrianglesByYawPoseMatchesLayoutPointMap) {
+    const std::vector<steplens::slm::export_::StlTriangle> local = {
+        steplens::slm::export_::StlTriangle{{0.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {0.0, 3.0, 4.0}},
+    };
+    steplens::slm::layout::RigidPoseMm pose;
+    pose.translation = {10.0, 10.0, 5.0};
+    pose.yawRadians = 0.0;
+    const auto world = steplens::slm::export_::transformTrianglesByYawPose(local, pose);
+    ASSERT_EQ(world.size(), 1u);
+    EXPECT_NEAR(world[0].a.x, 10.0, 1e-12);
+    EXPECT_NEAR(world[0].a.y, 10.0, 1e-12);
+    EXPECT_NEAR(world[0].a.z, 5.0, 1e-12);
+    EXPECT_NEAR(world[0].b.x, 12.0, 1e-12);
+    EXPECT_NEAR(world[0].c.y, 13.0, 1e-12);
+    EXPECT_NEAR(world[0].c.z, 9.0, 1e-12);
+
+    const auto mapped = steplens::slm::layout::transformLocalPointYaw({2.0, 0.0, 0.0}, pose);
+    EXPECT_NEAR(world[0].b.x, mapped.x, 1e-12);
+    EXPECT_NEAR(world[0].b.y, mapped.y, 1e-12);
+    EXPECT_NEAR(world[0].b.z, mapped.z, 1e-12);
+}
+
 TEST(SlmAsciiStlWriter, LoftPrismIncludesCenterlineVertices) {
     const std::vector<steplens::slm::export_::StlVec3Mm> line = {
         {0.0, 2.0, 4.0},

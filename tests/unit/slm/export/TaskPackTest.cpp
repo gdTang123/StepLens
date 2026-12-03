@@ -180,6 +180,30 @@ TEST(SlmTaskPack, FailedCheckDoesNotWrite) {
     EXPECT_FALSE(std::filesystem::exists(blocked / "support.stl"));
 }
 
+TEST(SlmTaskPack, HomologousCompensationAndPartDoNotFailInterferenceInPlateFrame) {
+    // 默认夹具语义：补偿体变到成形板系后与 part-compensated AABB 重合；支撑面接触零件底。
+    // 不得因同源角色重合失败；也不得靠「局部补偿 AABB 与世界盒 Y 不交」蒙混通过。
+    steplens::slm::export_::TaskPack pack;
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 5.0, 50.08, 14.0, 9.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Support,
+                    box(10.0, 10.0, 0.0, 50.08, 14.0, 5.0)); // 面接触
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                    box(10.0, 10.0, 5.0, 50.08, 14.0, 9.0)); // 成形板系下与零件重合
+    EXPECT_EQ(pack.check().status, steplens::slm::export_::TaskPackCheckStatus::Pass);
+    EXPECT_TRUE(pack.check().mayExport());
+
+    // 明显体积交叉（零件穿入支撑）仍不得导出。
+    steplens::slm::export_::TaskPack collide;
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                       box(10.0, 10.0, 0.0, 30.0, 25.0, 20.0));
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::Support, box(15.0, 10.0, 5.0, 35.0, 25.0, 25.0));
+    collide.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                       box(10.0, 10.0, 0.0, 30.0, 25.0, 20.0));
+    EXPECT_EQ(collide.check().status, steplens::slm::export_::TaskPackCheckStatus::InterferenceFailed);
+    EXPECT_FALSE(collide.check().mayExport());
+}
+
 TEST(SlmTaskPack, SerializationMarksUnverifiedNonMachineReadyNonBuildFile) {
     steplens::slm::export_::TaskPack pack;
     fillLegalSeparatedRoles(pack);
