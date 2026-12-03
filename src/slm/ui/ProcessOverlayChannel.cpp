@@ -31,6 +31,18 @@ const std::filesystem::path& ProcessOverlayChannel::boundOriginalPath() const no
     return m_boundOriginalPath;
 }
 
+void ProcessOverlayChannel::bindOpenedDocumentAabb(OpenedDocumentAabbResult summary) {
+    m_openedAabb = std::move(summary);
+}
+
+void ProcessOverlayChannel::clearOpenedDocumentAabb() {
+    m_openedAabb.reset();
+}
+
+const std::optional<OpenedDocumentAabbResult>& ProcessOverlayChannel::openedDocumentAabb() const noexcept {
+    return m_openedAabb;
+}
+
 void ProcessOverlayChannel::setEnvelopeReferenceVisible(bool visible) {
     if (m_envelopeVisible == visible) {
         return;

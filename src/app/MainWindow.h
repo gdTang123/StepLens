@@ -67,6 +67,8 @@ private:
     void endProcessNow();
     void showSlmWorkbenchPanel();
     void attachSlmOverlayChannel();
+    // 薄接线：把已打开文档 AABB 摘要交给 ProcessOverlayChannel；不跑主路径、不改 SceneHost。
+    void refreshOpenedDocumentAabbBinding();
 
     struct WindowLifetimeTrace {
         const char* event;

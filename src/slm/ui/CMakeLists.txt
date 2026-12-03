@@ -1,12 +1,16 @@
-# WP-HOOK：停靠面板框架、成形缸参考显示、工艺层叠加通道。不含算法。
+# WP-HOOK：停靠面板框架、成形缸参考显示、工艺层叠加通道；第一刀只读 AABB 适配器。
 steplens_add_module(slm_ui
     ProcessOverlayChannel.cpp
     ProcessOverlayChannel.h
+    OpenedDocumentAabb.cpp
+    OpenedDocumentAabb.h
     SlmWorkbenchPanel.cpp
     SlmWorkbenchPanel.h)
 target_link_libraries(steplens_slm_ui PUBLIC
     steplens::slm_geom
+    steplens::slm_layout
     steplens::pipeline
+    steplens::model
     Qt6::Widgets)
 
 # steplens_add_module 在链接 Qt 之前套了语言开关。Qt 会再注入同一组，MSVC 会报 D9025。

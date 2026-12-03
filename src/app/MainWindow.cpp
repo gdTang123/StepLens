@@ -11,6 +11,7 @@
 #include "model/DocumentRelease.h"
 #include "pipeline/LoadPipeline.h"
 #include "pipeline/SceneHost.h"
+#include "slm/ui/OpenedDocumentAabb.h"
 #include "slm/ui/ProcessOverlayChannel.h"
 #include "slm/ui/SlmWorkbenchPanel.h"
 #include "ui/AssemblyTreePanel.h"
@@ -69,6 +70,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -656,6 +658,7 @@ void MainWindow::refreshUi() {
                 m_propertyPanel->clearNode();
                 m_propertyPanel->clearMeasurements();
             }
+            refreshOpenedDocumentAabbBinding();
         }
     }
     if (const auto failure = m_pipeline->takeFailure()) {
@@ -857,6 +860,33 @@ void MainWindow::showSelectedNode(model::NodeId id) {
     if (m_propertyPanel != nullptr && m_treeDocument != nullptr) {
         m_propertyPanel->showNode(*m_treeDocument, id, name);
     }
+    refreshOpenedDocumentAabbBinding();
+}
+
+void MainWindow::refreshOpenedDocumentAabbBinding() {
+    if (m_slmOverlay == nullptr) {
+        return;
+    }
+    if (m_treeDocument == nullptr || m_currentOpenPath.empty()) {
+        m_slmOverlay->clearOpenedDocumentAabb();
+        return;
+    }
+    const auto ext = m_currentOpenPath.extension().u8string();
+    std::string format = "step";
+    if (ext == u8".igs" || ext == u8".iges" || ext == u8".IGS" || ext == u8".IGES") {
+        format = "iges";
+    }
+    std::optional<model::NodeId> nodeId;
+    if (m_hasSelection) {
+        nodeId = m_selectedId;
+    }
+    auto summary = slm::ui::extractOpenedDocumentAabbMm(*m_treeDocument, nodeId, m_currentOpenPath, format,
+                                                        slm::ui::kDefaultOpenedLiftZMm);
+    if (!summary.has_value()) {
+        m_slmOverlay->clearOpenedDocumentAabb();
+        return;
+    }
+    m_slmOverlay->bindOpenedDocumentAabb(std::move(*summary));
 }
 
 void MainWindow::showPartMenu(bool hasNode, model::NodeId id, QPoint globalPos) {
@@ -981,6 +1011,7 @@ void MainWindow::attachSlmOverlayChannel() {
     if (!m_currentOpenPath.empty()) {
         m_slmOverlay->bindOriginalPath(m_currentOpenPath);
     }
+    refreshOpenedDocumentAabbBinding();
 }
 
 void MainWindow::showSlmWorkbenchPanel() {
