@@ -30,7 +30,9 @@ enum class TaskPackRole : std::uint8_t {
 }
 
 // 角色网格：默认由 AABB 合成盒体写出；亦可挂已生成的 ASCII STL 字节（补偿体等）。
-// box 始终用于包络/干涉检查。第一期不冒称真实 STEP。
+// box 始终是成形板系下的包络/干涉检查包围盒（与 STL 顶点坐标系可以不同：
+// compensation.stl 可在变形局部系，但其 box 必须是变到成形板系后的 AABB）。
+// 第一期不冒称真实 STEP。
 struct RoleMeshBox {
     TaskPackRole role = TaskPackRole::PartCompensated;
     layout::WorldAabbMm box;

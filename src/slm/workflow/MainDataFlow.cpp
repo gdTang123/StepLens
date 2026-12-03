@@ -116,14 +116,32 @@ layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
     return part;
 }
 
+std::vector<export_::StlTriangle> MainDataFlow::makeCompensationLoftTriangles() const {
+    const deform::CompensationBody body = m_deform.makeCompensationFromRelease();
+    std::vector<export_::StlVec3Mm> centerline;
+    centerline.reserve(body.points.size());
+    for (const deform::Vec3Mm& p : body.points) {
+        centerline.push_back({p.x, p.y, p.z});
+    }
+    return export_::loftTopCenterlinePrism(centerline, m_partSy);
+}
+
 layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
-    layout::PlacedPart part = makeFirstPassPart();
+    layout::PlacedPart part;
     part.id = "second-pass-compensated";
+    // 位姿沿用第一遍刚体位姿（默认 translation (10,10,m_partTz)，yaw=0）。
+    part.pose = makeFirstPassPart().pose;
     if (m_forceSecondEnvelopeFail) {
-        // 顶满成形缸 Z=420，第二遍包络应失败。
+        // 顶满成形缸 Z=420，第二遍包络应失败。保留既有闸门测例注入行为。
         part.localBox = layout::makeBoxFromOrigin(10.0, 10.0, 420.0);
         part.pose.translation = {10.0, 10.0, 0.0};
+        return part;
     }
+    // 非测试路径：第二遍对象是取反补偿网格局部 AABB，不是第一遍 40×4×4 仅改 id 副本。
+    const std::vector<export_::StlTriangle> tris = makeCompensationLoftTriangles();
+    const layout::WorldAabbMm localAabb = export_::aabbOfTriangles(tris);
+    part.localBox = layout::LocalAabbMm{{localAabb.min.x, localAabb.min.y, localAabb.min.z},
+                                        {localAabb.max.x, localAabb.max.y, localAabb.max.z}};
     return part;
 }
 
@@ -165,8 +183,14 @@ bool MainDataFlow::runSecondPassChecks() {
 void MainDataFlow::prepareTaskPackRoles() {
     m_pack.clear();
     const layout::PlacedPart second = makeSecondPassPart();
-    const layout::WorldAabbMm partWorld = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
-    m_pack.setRoleBox(export_::TaskPackRole::PartCompensated, partWorld);
+    // 同一补偿网格：局部写出 compensation.stl；经第二遍位姿变到成形板系写出 part-compensated.stl。
+    const std::vector<export_::StlTriangle> localTris = makeCompensationLoftTriangles();
+    const std::vector<export_::StlTriangle> worldTris =
+        export_::transformTrianglesByYawPose(localTris, second.pose);
+    const layout::WorldAabbMm partWorld = export_::aabbOfTriangles(worldTris);
+    const std::vector<std::uint8_t> partStl =
+        export_::writeAsciiTriangleMeshStl("part-compensated", worldTris);
+    m_pack.setRoleMeshStl(export_::TaskPackRole::PartCompensated, partWorld, partStl);
 
     layout::WorldAabbMm supportWorld = partWorld;
     supportWorld.max.z = partWorld.min.z;
@@ -179,20 +203,13 @@ void MainDataFlow::prepareTaskPackRoles() {
         supportWorld.min.y = partWorld.min.y;
         supportWorld.max.y = partWorld.max.y;
     }
-    // 面接触：支撑顶 = 零件底，不构成 AABB 体积交叉。
+    // 面接触：支撑顶 = 零件底，不构成 AABB 体积交叉。setRoleBox 仍保留。
     m_pack.setRoleBox(export_::TaskPackRole::Support, supportWorld);
 
     // 补偿角色：取反点集放样网格（变形局部坐标），不是同外形平移 AABB 占位盒。
-    const deform::CompensationBody body = m_deform.makeCompensationFromRelease();
-    std::vector<export_::StlVec3Mm> centerline;
-    centerline.reserve(body.points.size());
-    for (const deform::Vec3Mm& p : body.points) {
-        centerline.push_back({p.x, p.y, p.z});
-    }
-    const std::vector<export_::StlTriangle> tris = export_::loftTopCenterlinePrism(centerline, m_partSy);
-    const layout::WorldAabbMm compAabb = export_::aabbOfTriangles(tris);
-    const std::vector<std::uint8_t> compStl = export_::writeAsciiTriangleMeshStl("compensation", tris);
-    m_pack.setRoleMeshStl(export_::TaskPackRole::Compensation, compAabb, compStl);
+    // 包络/干涉检查用成形板系 AABB（与 part-compensated 同源），不得用局部盒与世界盒混比。
+    const std::vector<std::uint8_t> compStl = export_::writeAsciiTriangleMeshStl("compensation", localTris);
+    m_pack.setRoleMeshStl(export_::TaskPackRole::Compensation, partWorld, compStl);
 }
 
 bool MainDataFlow::runSliceAndPack() {

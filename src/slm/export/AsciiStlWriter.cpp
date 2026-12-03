@@ -151,6 +151,20 @@ std::vector<StlTriangle> loftTopCenterlinePrism(const std::vector<StlVec3Mm>& to
     return tris;
 }
 
+std::vector<StlTriangle> transformTrianglesByYawPose(const std::vector<StlTriangle>& triangles,
+                                                     const layout::RigidPoseMm& pose) {
+    std::vector<StlTriangle> out;
+    out.reserve(triangles.size());
+    const auto mapPoint = [&pose](const StlVec3Mm& p) {
+        const layout::Vec3Mm w = layout::transformLocalPointYaw(layout::Vec3Mm{p.x, p.y, p.z}, pose);
+        return StlVec3Mm{w.x, w.y, w.z};
+    };
+    for (const StlTriangle& t : triangles) {
+        out.push_back(StlTriangle{mapPoint(t.a), mapPoint(t.b), mapPoint(t.c)});
+    }
+    return out;
+}
+
 layout::WorldAabbMm aabbOfTriangles(const std::vector<StlTriangle>& triangles) {
     layout::WorldAabbMm box;
     if (triangles.empty()) {

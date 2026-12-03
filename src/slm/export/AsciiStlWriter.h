@@ -34,6 +34,10 @@ struct StlTriangle {
 [[nodiscard]] std::vector<StlTriangle> loftTopCenterlinePrism(const std::vector<StlVec3Mm>& topCenterline,
                                                               double widthMm);
 
+// 顶点按 RigidPoseMm（绕 Z 偏航 + 平移）变到成形板系；数学与 layout::transformLocalPointYaw 一致。
+[[nodiscard]] std::vector<StlTriangle> transformTrianglesByYawPose(const std::vector<StlTriangle>& triangles,
+                                                                   const layout::RigidPoseMm& pose);
+
 [[nodiscard]] layout::WorldAabbMm aabbOfTriangles(const std::vector<StlTriangle>& triangles);
 
 } // namespace steplens::slm::export_
