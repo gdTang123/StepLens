@@ -56,10 +56,37 @@ void MainDataFlow::reset() {
 }
 
 void MainDataFlow::configureDefaultSyntheticFixture() {
+    m_openedSource = false;
+    m_localBox = layout::makeBoxFromOrigin(40.0, 4.0, 4.0);
+    m_pose.translation = {10.0, 10.0, 5.0};
+    m_pose.yawRadians = 0.0;
+    m_partId = "first-pass-fixture";
+    m_sourcePath.clear();
+    m_sourceFormat.clear();
+    m_sourceChecksum.clear();
+    m_rotationLimitNote.clear();
     m_partSx = 40.0;
     m_partSy = 4.0;
     m_partSz = 4.0;
     m_partTz = 5.0;
+}
+
+void MainDataFlow::configureFromOpenedAabbMm(OpenedAabbFlowConfig config) {
+    m_openedSource = true;
+    m_localBox = config.localBoxMm;
+    m_pose = config.pose;
+    m_partId = config.partId.empty() ? std::string("opened-step") : std::move(config.partId);
+    if (m_partId == "first-pass-fixture") {
+        m_partId = "opened-step";
+    }
+    m_sourcePath = std::move(config.sourcePath);
+    m_sourceFormat = std::move(config.openFormat);
+    m_sourceChecksum = std::move(config.checksum);
+    m_rotationLimitNote = std::move(config.rotationLimitNote);
+    m_partSx = m_localBox.sizeX();
+    m_partSy = m_localBox.sizeY();
+    m_partSz = m_localBox.sizeZ();
+    m_partTz = m_pose.translation.z;
 }
 
 void MainDataFlow::setSecondPassEnvelopeOverflowForTest(bool enabled) {
@@ -107,12 +134,19 @@ bool MainDataFlow::hasStage(FlowStage stage, bool requireOk) const noexcept {
     return false;
 }
 
+bool MainDataFlow::openedAabbSourceConfigured() const noexcept {
+    return m_openedSource;
+}
+
+layout::PlacedPart MainDataFlow::configuredFirstPassPart() const {
+    return makeFirstPassPart();
+}
+
 layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
     layout::PlacedPart part;
-    part.id = "first-pass-fixture";
-    part.localBox = layout::makeBoxFromOrigin(m_partSx, m_partSy, m_partSz);
-    part.pose.translation = {10.0, 10.0, m_partTz};
-    part.pose.yawRadians = 0.0;
+    part.id = m_partId;
+    part.localBox = m_localBox;
+    part.pose = m_pose;
     return part;
 }
 
@@ -129,7 +163,7 @@ std::vector<export_::StlTriangle> MainDataFlow::makeCompensationLoftTriangles() 
 layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
     layout::PlacedPart part;
     part.id = "second-pass-compensated";
-    // 位姿沿用第一遍刚体位姿（默认 translation (10,10,m_partTz)，yaw=0）。
+    // 位姿沿用第一遍刚体位姿（C2）。合成默认多为 (10,10,5)；已打开源为显式传入位姿。
     part.pose = makeFirstPassPart().pose;
     if (m_forceSecondEnvelopeFail) {
         // 顶满成形缸 Z=420，第二遍包络应失败。保留既有闸门测例注入行为。
@@ -137,7 +171,7 @@ layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
         part.pose.translation = {10.0, 10.0, 0.0};
         return part;
     }
-    // 非测试路径：第二遍对象是取反补偿网格局部 AABB，不是第一遍 40×4×4 仅改 id 副本。
+    // 非测试路径：第二遍对象是取反补偿网格局部 AABB，不是第一遍仅改 id 副本。
     const std::vector<export_::StlTriangle> tris = makeCompensationLoftTriangles();
     const layout::WorldAabbMm localAabb = export_::aabbOfTriangles(tris);
     part.localBox = layout::LocalAabbMm{{localAabb.min.x, localAabb.min.y, localAabb.min.z},
@@ -251,7 +285,18 @@ bool MainDataFlow::runMainPath() {
     const layout::PlacedPart first = makeFirstPassPart();
     m_layout1.placePart(first);
     const auto layout1 = m_layout1.check();
-    record(FlowStage::FirstLayout, layout1.mayExport(), layout1.message);
+    {
+        const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(first.localBox, first.pose);
+        std::ostringstream note;
+        note << layout1.message << "; part_id=" << first.id
+             << "; opened_aabb_source=" << (m_openedSource ? 1 : 0) << "; world_min=(" << world.min.x << ","
+             << world.min.y << "," << world.min.z << "); world_max=(" << world.max.x << "," << world.max.y
+             << "," << world.max.z << ")";
+        if (!m_rotationLimitNote.empty()) {
+            note << "; " << m_rotationLimitNote;
+        }
+        record(FlowStage::FirstLayout, layout1.mayExport(), note.str());
+    }
     if (!layout1.mayExport()) {
         return false;
     }
@@ -330,7 +375,10 @@ std::string MainDataFlow::serializeTrace() const {
     out << "status=unverified;not-machine-ready;not-build-package;not-FAR;not-CLI;not-SLC;"
            "not-MakeStar-executable\n";
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
-           "not-compensation-effect;uniform-scale-contrast-only-not-delivery\n";
+           "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
+           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close\n";
+    out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
+    out << "first_pass_part_id=" << m_partId << "\n";
     out << "release_separate=" << (m_releaseWasSeparate ? 1 : 0) << "\n";
     out << "uniform_scale_in_delivery=" << (m_uniformScaleInDelivery ? 1 : 0) << "\n";
     out << "may_export=" << (m_mayExport ? 1 : 0) << "\n";
@@ -342,6 +390,43 @@ std::string MainDataFlow::serializeTrace() const {
         out << "step stage=" << stageName(r.stage) << " ok=" << (r.ok ? 1 : 0) << " note=" << r.note << "\n";
     }
     return out.str();
+}
+
+std::vector<std::uint8_t> MainDataFlow::serializeFirstPassSourceSummary() const {
+    const layout::PlacedPart first = makeFirstPassPart();
+    const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(first.localBox, first.pose);
+    std::ostringstream out;
+    out << "steplens-slm-first-pass-source-v1\n";
+    out << "status=unverified;not-machine-ready;not-build-package;not-real-mesh-two-pass;"
+           "not-LOCK-ARCH-1-or-3-unconditional-close\n";
+    out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
+    out << "part_id=" << first.id << "\n";
+    out << "open_format=" << m_sourceFormat << "\n";
+    {
+        const std::u8string utf8 = m_sourcePath.u8string();
+        out << "source_path=" << std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size()) << "\n";
+    }
+    out << "checksum=" << m_sourceChecksum << "\n";
+    out << "local_aabb_mm_min=(" << first.localBox.min.x << "," << first.localBox.min.y << ","
+        << first.localBox.min.z << ")\n";
+    out << "local_aabb_mm_max=(" << first.localBox.max.x << "," << first.localBox.max.y << ","
+        << first.localBox.max.z << ")\n";
+    out << "pose_tx=" << first.pose.translation.x << "\n";
+    out << "pose_ty=" << first.pose.translation.y << "\n";
+    out << "pose_tz=" << first.pose.translation.z << "\n";
+    out << "pose_yaw=" << first.pose.yawRadians << "\n";
+    out << "world_min=(" << world.min.x << "," << world.min.y << "," << world.min.z << ")\n";
+    out << "world_max=(" << world.max.x << "," << world.max.y << "," << world.max.z << ")\n";
+    out << "rotation_limit=" << m_rotationLimitNote << "\n";
+    out << "solver=cantilever-inherent-strain-simplified;not-fem;not-calibrated\n";
+    out << "compensation=centerline-loft;not-occt-surface-invert\n";
+    const std::string text = out.str();
+    return std::vector<std::uint8_t>(text.begin(), text.end());
+}
+
+SaveOutcome MainDataFlow::saveFirstPassSourceSummaryAs(const TaskSession& session,
+                                                       const std::filesystem::path& target) const {
+    return session.saveProcessResultAs(target, serializeFirstPassSourceSummary());
 }
 
 SaveOutcome MainDataFlow::saveTaskPackDirectory(const TaskSession& session,
@@ -360,6 +445,13 @@ SaveOutcome MainDataFlow::saveTaskPackDirectory(const TaskSession& session,
         m_deform.saveCompensationAndRecordAs(session, directory / "deform-compensation-record.txt");
     if (record.reason != SaveRejectReason::Ok) {
         return record;
+    }
+    if (m_openedSource) {
+        const SaveOutcome summary =
+            saveFirstPassSourceSummaryAs(session, directory / "first-pass-source-aabb.txt");
+        if (summary.reason != SaveRejectReason::Ok) {
+            return summary;
+        }
     }
     return outcome;
 }

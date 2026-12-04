@@ -5,6 +5,7 @@
 #include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPack.h"
 #include "slm/layout/LayoutPlan.h"
+#include "slm/layout/LayoutTypes.h"
 #include "slm/slice/SlicePreview.h"
 #include "slm/support/SupportPlan.h"
 
@@ -33,6 +34,18 @@ struct FlowStepRecord {
     std::string note;
 };
 
+// 已打开 STEP/IGES 的毫米 AABB 第一遍来源配置（第一刀）。
+// 不是真实网格两遍贯通；不闭合 LOCK-ARCH 第 1/第 3 项。
+struct OpenedAabbFlowConfig {
+    layout::LocalAabbMm localBoxMm;
+    layout::RigidPoseMm pose;
+    std::string partId;
+    std::filesystem::path sourcePath;
+    std::string openFormat;
+    std::string checksum;
+    std::string rotationLimitNote = "world-aabb-only;explicit-pose;no-silent-yaw-from-general-assembly-trsf";
+};
+
 // 主数据流贯通编排（WP-INT）。只调各包已公布契约；成果未验证；非上机；非建造包。
 // 均匀三轴缩放只作对照，不进入主路径交付。
 class MainDataFlow {
@@ -41,6 +54,9 @@ public:
 
     // 合成夹具默认配置（固定位姿盒体 + 悬臂预测）。
     void configureDefaultSyntheticFixture();
+
+    // 真实已打开文档 AABB（毫米）+ 显式刚体位姿；零件 id 不得为 first-pass-fixture。
+    void configureFromOpenedAabbMm(OpenedAabbFlowConfig config);
 
     // 测试闸门注入（非 GUI）。
     void setSecondPassEnvelopeOverflowForTest(bool enabled);
@@ -61,12 +77,19 @@ public:
     [[nodiscard]] bool uniformScaleEnteredDelivery() const noexcept;
     [[nodiscard]] bool mayExport() const noexcept;
     [[nodiscard]] bool hasStage(FlowStage stage, bool requireOk) const noexcept;
+    [[nodiscard]] bool openedAabbSourceConfigured() const noexcept;
+    [[nodiscard]] layout::PlacedPart configuredFirstPassPart() const;
 
     [[nodiscard]] std::string serializeTrace() const;
+    [[nodiscard]] std::vector<std::uint8_t> serializeFirstPassSourceSummary() const;
 
     // 经会话另存任务包目录；失败不得写出目标文件，不覆盖原件。
     [[nodiscard]] SaveOutcome saveTaskPackDirectory(const TaskSession& session,
                                                     const std::filesystem::path& directory) const;
+
+    // 旁路：第一遍来源摘要（非任务包角色 STL），不得写到原件路径。
+    [[nodiscard]] SaveOutcome saveFirstPassSourceSummaryAs(const TaskSession& session,
+                                                           const std::filesystem::path& target) const;
 
 private:
     void record(FlowStage stage, bool ok, std::string note);
@@ -95,6 +118,15 @@ private:
     bool m_forceSecondEnvelopeFail = false;
     bool m_forceSecondInterference = false;
     bool m_forceSliceEmpty = false;
+
+    bool m_openedSource = false;
+    layout::LocalAabbMm m_localBox{{0.0, 0.0, 0.0}, {40.0, 4.0, 4.0}};
+    layout::RigidPoseMm m_pose{{10.0, 10.0, 5.0}, 0.0};
+    std::string m_partId = "first-pass-fixture";
+    std::filesystem::path m_sourcePath;
+    std::string m_sourceFormat;
+    std::string m_sourceChecksum;
+    std::string m_rotationLimitNote;
 
     double m_partSx = 40.0;
     double m_partSy = 4.0;

@@ -1,10 +1,13 @@
 add_executable(steplens_slm_ui_tests
     ProcessOverlayChannelTest.cpp
-    SlmWorkbenchPanelTest.cpp)
+    SlmWorkbenchPanelTest.cpp
+    OpenedDocumentAabbTest.cpp)
 target_include_directories(steplens_slm_ui_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(steplens_slm_ui_tests PRIVATE
     steplens::slm_ui
+    steplens::slm_layout
     steplens::pipeline
+    steplens::model
     GTest::gtest_main
     Qt6::Widgets)
 steplens_apply_warnings(steplens_slm_ui_tests)

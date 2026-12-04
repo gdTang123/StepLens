@@ -1,10 +1,12 @@
 #pragma once
 
 #include "slm/geom/BuildEnvelope.h"
+#include "slm/ui/OpenedDocumentAabb.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace steplens {
@@ -39,6 +41,11 @@ public:
     void clearBoundOriginalPath();
     [[nodiscard]] const std::filesystem::path& boundOriginalPath() const noexcept;
 
+    // 薄接线：缓存已打开文档 AABB 摘要；不跑主路径、不写盘、不改 SceneHost。
+    void bindOpenedDocumentAabb(OpenedDocumentAabbResult summary);
+    void clearOpenedDocumentAabb();
+    [[nodiscard]] const std::optional<OpenedDocumentAabbResult>& openedDocumentAabb() const noexcept;
+
     void setEnvelopeReferenceVisible(bool visible);
     [[nodiscard]] bool envelopeReferenceVisible() const noexcept;
     [[nodiscard]] EnvelopeReferenceSpec envelopeReference() const noexcept;
@@ -57,6 +64,7 @@ private:
     SceneHost* m_host = nullptr;
     std::function<void()> m_requestRedraw;
     std::filesystem::path m_boundOriginalPath;
+    std::optional<OpenedDocumentAabbResult> m_openedAabb;
     bool m_envelopeVisible = false;
     std::uint32_t m_redrawRequests = 0;
 };
