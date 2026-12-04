@@ -366,7 +366,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, SyntheticFixtureStillAabbAndPasses) {
     EXPECT_EQ(flow.configuredFirstPassPart().id, "first-pass-fixture");
 }
 
-// D1：opened 已标记但未放入工艺形体时，禁止切第二遍世界 AABB 矩形层并过闸门。
+// opened 无形体：FirstSupport 禁止静默 AABB 支撑；D1 切片闭门仍保留在 runSliceAndPack。
 TEST(SlmOpenedShapeSliceMainDataFlow, OpenedWithoutPlacedShapeRejectsSliceAndExport) {
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
     cfg.localBoxMm = steplens::slm::layout::makeBoxFromOrigin(10.0, 20.0, 30.0);
@@ -384,15 +384,14 @@ TEST(SlmOpenedShapeSliceMainDataFlow, OpenedWithoutPlacedShapeRejectsSliceAndExp
     EXPECT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());
 
-    // 硬断言：未写入任何切片层，也未持有形体；不是「成功切出第二遍 AABB 矩形」。
-    EXPECT_FALSE(flow.slicePreview().hasPlacedShapeMm());
-    EXPECT_EQ(flow.slicePreview().layerCount(), 0u);
-    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SlicePreview, false));
+    // 方案 S：无形体在 FirstSupport 即拒绝，不得静默生成 AABB 支撑。
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::FirstSupport, false));
     EXPECT_FALSE(flow.hasStage(steplens::slm::workflow::FlowStage::TaskPackReady, true));
+    EXPECT_EQ(flow.slicePreview().layerCount(), 0u);
 
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("opened_aabb_source=1"), std::string::npos);
     EXPECT_NE(trace.find("opened_shape_source=0"), std::string::npos);
-    EXPECT_NE(trace.find("d1-reject"), std::string::npos);
+    EXPECT_NE(trace.find("support-reject"), std::string::npos);
     EXPECT_EQ(trace.find("source=synthetic-or-second-pass-aabb-prism"), std::string::npos);
 }

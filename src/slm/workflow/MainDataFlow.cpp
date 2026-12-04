@@ -6,6 +6,15 @@
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
+
+#include <cmath>
 #include <sstream>
 #include <vector>
 
@@ -34,6 +43,64 @@ const char* stageName(FlowStage stage) {
         return "task-pack-ready";
     }
     return "unknown";
+}
+
+// 由局部 AABB + RigidPoseMm 构造已摆放毫米实体（供第二遍放样体接触；非真实补偿网格）。
+TopoDS_Shape placedSolidFromLocalAabb(const layout::LocalAabbMm& local, const layout::RigidPoseMm& pose) {
+    const double dx = local.sizeX();
+    const double dy = local.sizeY();
+    const double dz = local.sizeZ();
+    if (!(dx > 0.0) || !(dy > 0.0) || !(dz > 0.0)) {
+        return {};
+    }
+    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(local.min.x, local.min.y, local.min.z), dx, dy, dz).Shape();
+    gp_Trsf rotate;
+    if (std::abs(pose.yawRadians) > 1e-15) {
+        rotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), pose.yawRadians);
+    }
+    gp_Trsf translate;
+    translate.SetTranslation(gp_Vec(pose.translation.x, pose.translation.y, pose.translation.z));
+    BRepBuilderAPI_Transform placed(box, translate.Multiplied(rotate), Standard_True);
+    return placed.Shape();
+}
+
+std::vector<export_::StlTriangle> trianglesForSupportPrism(const support::SupportDefinition& support) {
+    const layout::WorldAabbMm world = support::worldAabbOf(support);
+    // 有偏航时 worldAabb 是外包；导出用局部八顶点变换以保持真实棱柱。
+    const layout::Vec3Mm corners[8] = {
+        {support.localBox.min.x, support.localBox.min.y, support.localBox.min.z},
+        {support.localBox.max.x, support.localBox.min.y, support.localBox.min.z},
+        {support.localBox.max.x, support.localBox.max.y, support.localBox.min.z},
+        {support.localBox.min.x, support.localBox.max.y, support.localBox.min.z},
+        {support.localBox.min.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.max.y, support.localBox.max.z},
+        {support.localBox.min.x, support.localBox.max.y, support.localBox.max.z},
+    };
+    export_::StlVec3Mm w[8];
+    for (int i = 0; i < 8; ++i) {
+        const auto p = layout::transformLocalPointYaw(corners[i], support.pose);
+        w[i] = {p.x, p.y, p.z};
+    }
+    std::vector<export_::StlTriangle> tris;
+    auto push = [&](const export_::StlVec3Mm& a, const export_::StlVec3Mm& b, const export_::StlVec3Mm& c) {
+        tris.push_back({a, b, c});
+    };
+    // 底 / 顶 / 侧面（外向近似）
+    push(w[0], w[1], w[2]);
+    push(w[0], w[2], w[3]);
+    push(w[4], w[6], w[5]);
+    push(w[4], w[7], w[6]);
+    push(w[0], w[4], w[5]);
+    push(w[0], w[5], w[1]);
+    push(w[1], w[5], w[6]);
+    push(w[1], w[6], w[2]);
+    push(w[2], w[6], w[7]);
+    push(w[2], w[7], w[3]);
+    push(w[3], w[7], w[4]);
+    push(w[3], w[4], w[0]);
+    (void)world;
+    return tris;
 }
 
 } // namespace
@@ -198,6 +265,14 @@ bool MainDataFlow::runSecondPassChecks() {
     const auto layoutCheck = m_layout2.check();
 
     m_support2.setFixturePart(second);
+    if (m_openedSource) {
+        // 第二遍 opened：对中线放样体外形做面接触（过程几何，非真实补偿网格）。
+        const TopoDS_Shape loftSolid = placedSolidFromLocalAabb(second.localBox, second.pose);
+        m_support2.setPlacedFixtureShapeMm(loftSolid);
+        m_support2.setLoftBodyContact(true);
+    } else {
+        m_support2.clearPlacedFixtureShapeMm();
+    }
     if (!(second.pose.translation.z > 0.0) && second.localBox.min.z + second.pose.translation.z <= 0.0) {
         // 顶满夹具底面可能在 z=0，支撑生成可能为 0；仍以排版包络失败为主闸门。
     } else {
@@ -220,6 +295,10 @@ bool MainDataFlow::runSecondPassChecks() {
     std::ostringstream note;
     note << "layout=" << (layoutOk ? "pass" : "fail") << "; support=" << (supportOk ? "pass" : "fail")
          << "; editable-adjust-available;not-full-auto-regen";
+    if (m_openedSource) {
+        note << "; loft-body-contact;not-real-compensation-mesh-support;"
+                "contact-loft-outline-not-loft-world-aabb";
+    }
     record(FlowStage::SecondLayoutSupportCheck, ok, note.str());
     m_secondPassOk = ok;
     return ok;
@@ -237,19 +316,45 @@ void MainDataFlow::prepareTaskPackRoles() {
         export_::writeAsciiTriangleMeshStl("part-compensated", worldTris);
     m_pack.setRoleMeshStl(export_::TaskPackRole::PartCompensated, partWorld, partStl);
 
-    layout::WorldAabbMm supportWorld = partWorld;
-    supportWorld.max.z = partWorld.min.z;
-    supportWorld.min.z = 0.0;
-    if (!(supportWorld.max.z > supportWorld.min.z)) {
+    if (m_openedSource) {
+        // opened：Support 角色跟第二遍未抑制生成结果走，不得 setRoleBox(补偿世界 AABB 柱)。
+        std::vector<export_::StlTriangle> supportTris;
+        layout::WorldAabbMm supportEnv{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        bool firstSup = true;
+        for (const support::SupportDefinition& s : m_support2.exportableSupports()) {
+            auto tris = trianglesForSupportPrism(s);
+            supportTris.insert(supportTris.end(), tris.begin(), tris.end());
+            const layout::WorldAabbMm w = support::worldAabbOf(s);
+            if (firstSup) {
+                supportEnv = w;
+                firstSup = false;
+            } else {
+                supportEnv.min.x = std::min(supportEnv.min.x, w.min.x);
+                supportEnv.min.y = std::min(supportEnv.min.y, w.min.y);
+                supportEnv.min.z = std::min(supportEnv.min.z, w.min.z);
+                supportEnv.max.x = std::max(supportEnv.max.x, w.max.x);
+                supportEnv.max.y = std::max(supportEnv.max.y, w.max.y);
+                supportEnv.max.z = std::max(supportEnv.max.z, w.max.z);
+            }
+        }
+        const std::vector<std::uint8_t> supportStl =
+            export_::writeAsciiTriangleMeshStl("support", supportTris);
+        m_pack.setRoleMeshStl(export_::TaskPackRole::Support, supportEnv, supportStl);
+    } else {
+        layout::WorldAabbMm supportWorld = partWorld;
+        supportWorld.max.z = partWorld.min.z;
         supportWorld.min.z = 0.0;
-        supportWorld.max.z = 1.0;
-        supportWorld.min.x = partWorld.min.x;
-        supportWorld.max.x = partWorld.max.x;
-        supportWorld.min.y = partWorld.min.y;
-        supportWorld.max.y = partWorld.max.y;
+        if (!(supportWorld.max.z > supportWorld.min.z)) {
+            supportWorld.min.z = 0.0;
+            supportWorld.max.z = 1.0;
+            supportWorld.min.x = partWorld.min.x;
+            supportWorld.max.x = partWorld.max.x;
+            supportWorld.min.y = partWorld.min.y;
+            supportWorld.max.y = partWorld.max.y;
+        }
+        // 合成对照：面接触 AABB 整柱 setRoleBox 保留。
+        m_pack.setRoleBox(export_::TaskPackRole::Support, supportWorld);
     }
-    // 面接触：支撑顶 = 零件底，不构成 AABB 体积交叉。setRoleBox 仍保留。
-    m_pack.setRoleBox(export_::TaskPackRole::Support, supportWorld);
 
     // 补偿角色：取反点集放样网格（变形局部坐标），不是同外形平移 AABB 占位盒。
     // 包络/干涉检查用成形板系 AABB（与 part-compensated 同源），不得用局部盒与世界盒混比。
@@ -336,10 +441,31 @@ bool MainDataFlow::runMainPath() {
 
     // 2) 第一遍自动支撑
     m_support1.clear();
+    if (m_openedSource && m_placedShapeMm.IsNull()) {
+        // opened 无形体：禁止静默退回 AABB 棱柱（与 D1 切片闭门并列）。
+        record(FlowStage::FirstSupport, false,
+               "opened-without-placed-shape;support-reject;not-world-aabb-prism;"
+               "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close");
+        return false;
+    }
     m_support1.setFixturePart(first);
+    if (m_openedSource) {
+        m_support1.setPlacedFixtureShapeMm(m_placedShapeMm);
+    } else {
+        m_support1.clearPlacedFixtureShapeMm();
+    }
     (void)m_support1.generateEditableSupports();
     const auto support1 = m_support1.check();
-    record(FlowStage::FirstSupport, support1.mayExport(), support1.message);
+    {
+        std::ostringstream note;
+        note << support1.message;
+        if (m_openedSource) {
+            note << "; placed-shape-face-contact;not-world-aabb-bottom-rectangle";
+        } else {
+            note << "; synthetic-world-aabb-prism";
+        }
+        record(FlowStage::FirstSupport, support1.mayExport(), note.str());
+    }
     if (!support1.mayExport()) {
         return false;
     }
@@ -411,7 +537,8 @@ std::string MainDataFlow::serializeTrace() const {
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
-           "slice-opens-part-not-compensation;support-from-second-pass-world-aabb;"
+           "slice-opens-part-not-compensation;support-opened-face-contact;"
+           "loft-body-contact;not-real-compensation-mesh-support;"
            "solver-cantilever-rect-along-x;compensation-centerline-loft\n";
     out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
     out << "opened_shape_source=" << (openedShapeConfigured() ? 1 : 0) << "\n";
