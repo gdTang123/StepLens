@@ -3,7 +3,24 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/layout/LayoutCheck.h"
 
+#include <BRepAlgoAPI_Section.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <Bnd_Box.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopTools_HSequenceOfShape.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Dir.hxx>
+#include <gp_Pln.hxx>
+#include <gp_Pnt.hxx>
+
 #include <cmath>
+#include <vector>
 
 namespace steplens::slm::support {
 namespace {
@@ -40,10 +57,112 @@ bool clearInterferenceBeyondAttachment(const layout::WorldAabbMm& support, const
     return true;
 }
 
+bool collectSectionWires(const TopoDS_Shape& shape, double zSample,
+                         Handle(TopTools_HSequenceOfShape) * wiresOut) {
+    if (wiresOut == nullptr || shape.IsNull()) {
+        return false;
+    }
+    const gp_Pln plane(gp_Pnt(0.0, 0.0, zSample), gp_Dir(0.0, 0.0, 1.0));
+    BRepAlgoAPI_Section section(shape, plane, Standard_False);
+    section.ComputePCurveOn1(Standard_True);
+    section.Approximation(Standard_True);
+    section.Build();
+    if (!section.IsDone()) {
+        return false;
+    }
+    Handle(TopTools_HSequenceOfShape) edges = new TopTools_HSequenceOfShape();
+    for (TopExp_Explorer edgeIt(section.Shape(), TopAbs_EDGE); edgeIt.More(); edgeIt.Next()) {
+        edges->Append(edgeIt.Current());
+    }
+    if (edges->Length() == 0) {
+        return false;
+    }
+    Handle(TopTools_HSequenceOfShape) wires;
+    ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, 1.0e-4, Standard_False, wires);
+    if (wires.IsNull() || wires->Length() == 0) {
+        return false;
+    }
+    *wiresOut = wires;
+    return true;
+}
+
+std::vector<TopoDS_Face> makeFootprintFaces(const Handle(TopTools_HSequenceOfShape) & wires, double zSample) {
+    std::vector<TopoDS_Face> faces;
+    if (wires.IsNull()) {
+        return faces;
+    }
+    const gp_Pln plane(gp_Pnt(0.0, 0.0, zSample), gp_Dir(0.0, 0.0, 1.0));
+    for (int i = 1; i <= wires->Length(); ++i) {
+        const TopoDS_Shape& w = wires->Value(i);
+        if (w.IsNull() || w.ShapeType() != TopAbs_WIRE) {
+            continue;
+        }
+        BRepBuilderAPI_MakeFace maker(plane, TopoDS::Wire(w));
+        if (!maker.IsDone()) {
+            continue;
+        }
+        faces.push_back(maker.Face());
+    }
+    return faces;
+}
+
+bool pointInsideAnyFootprintFace(double x, double y, double zSample, const std::vector<TopoDS_Face>& faces) {
+    const gp_Pnt p(x, y, zSample);
+    for (const TopoDS_Face& face : faces) {
+        BRepClass_FaceClassifier classifier(face, p, 1.0e-4);
+        const TopAbs_State state = classifier.State();
+        if (state == TopAbs_IN || state == TopAbs_ON) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pointInsideSolid(const TopoDS_Shape& shape, double x, double y, double zSample) {
+    TopoDS_Shape solid = shape;
+    if (shape.ShapeType() != TopAbs_SOLID) {
+        TopExp_Explorer solidIt(shape, TopAbs_SOLID);
+        if (!solidIt.More()) {
+            return false;
+        }
+        solid = solidIt.Current();
+    }
+    BRepClass3d_SolidClassifier classifier(solid);
+    classifier.Perform(gp_Pnt(x, y, zSample), 1.0e-6);
+    const TopAbs_State state = classifier.State();
+    return state == TopAbs_IN || state == TopAbs_ON;
+}
+
+bool xyInsideFootprint(const TopoDS_Shape& shape, double x, double y, double zSample,
+                       const std::vector<TopoDS_Face>& faces) {
+    if (pointInsideSolid(shape, x, y, zSample)) {
+        return true;
+    }
+    return pointInsideAnyFootprintFace(x, y, zSample, faces);
+}
+
+bool supportTopCornersInsideFootprint(const SupportDefinition& support, const TopoDS_Shape& shape,
+                                      double zSample, const std::vector<TopoDS_Face>& faces) {
+    const layout::Vec3Mm locals[4] = {
+        {support.localBox.min.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.max.y, support.localBox.max.z},
+        {support.localBox.min.x, support.localBox.max.y, support.localBox.max.z},
+    };
+    for (const auto& local : locals) {
+        const auto w = layout::transformLocalPointYaw(local, support.pose);
+        if (!xyInsideFootprint(shape, w.x, w.y, zSample, faces)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
-                                 const std::vector<SupportDefinition>& supports) {
+                                 const std::vector<SupportDefinition>& supports,
+                                 const TopoDS_Shape* footprintShapeMm) {
     SupportCheckResult result;
     if (deviceId != ProcessWindowRecord::device()) {
         result.status = SupportCheckStatus::WrongDevice;
@@ -57,6 +176,37 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
     }
 
     const layout::WorldAabbMm partWorld = layout::worldAabbFromLocalYaw(part.localBox, part.pose);
+
+    double footprintZmin = 0.0;
+    double footprintZSample = 0.0;
+    bool hasFootprint = false;
+    std::vector<TopoDS_Face> footprintFaces;
+    if (footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
+        Bnd_Box box;
+        BRepBndLib::Add(*footprintShapeMm, box);
+        box.SetGap(0.0);
+        if (box.IsVoid()) {
+            result.status = SupportCheckStatus::FootprintFailed;
+            result.message = "已摆放形体包围盒无效，无法校核面接触足迹";
+            return result;
+        }
+        footprintZmin = box.CornerMin().Z();
+        const double extentZ = box.CornerMax().Z() - footprintZmin;
+        footprintZSample = footprintZmin + std::min(0.2, std::max(0.05, 0.02 * extentZ));
+        Handle(TopTools_HSequenceOfShape) wires;
+        if (!collectSectionWires(*footprintShapeMm, footprintZSample, &wires)) {
+            result.status = SupportCheckStatus::NonPlanarBottom;
+            result.message = "已摆放形体底部无法得到稳定水平接触轮廓（非近平面底面）";
+            return result;
+        }
+        footprintFaces = makeFootprintFaces(wires, footprintZSample);
+        if (footprintFaces.empty()) {
+            result.status = SupportCheckStatus::NonPlanarBottom;
+            result.message = "已摆放形体底部无法构造水平接触面（非近平面底面）";
+            return result;
+        }
+        hasFootprint = true;
+    }
 
     std::size_t active = 0;
     for (const SupportDefinition& support : supports) {
@@ -86,6 +236,21 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）";
             return result;
+        }
+
+        if (hasFootprint) {
+            // 顶面附着带：支撑顶须贴近形体 zmin。
+            if (std::abs(world.max.z - footprintZmin) > kAttachmentBandMm + 1e-6) {
+                result.status = SupportCheckStatus::FootprintFailed;
+                result.message = "支撑顶面未落在已摆放形体底面附着带内";
+                return result;
+            }
+            if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
+                                                  footprintFaces)) {
+                result.status = SupportCheckStatus::FootprintFailed;
+                result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
+                return result;
+            }
         }
     }
 

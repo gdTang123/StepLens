@@ -4,6 +4,8 @@
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
+#include <TopoDS_Shape.hxx>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -17,6 +19,8 @@ enum class SupportCheckStatus : std::uint8_t {
     EmptyActiveSet = 3,
     WrongDevice = 4,
     MissingPart = 5,
+    FootprintFailed = 6,
+    NonPlanarBottom = 7,
 };
 
 struct SupportCheckResult {
@@ -31,7 +35,9 @@ struct SupportCheckResult {
 };
 
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
+// footprintShape 非空时：支撑顶面 XY 必须落在形体水平底面轮廓内（不得靠世界 AABB 底面矩形过闸）。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
-                                               const std::vector<SupportDefinition>& supports);
+                                               const std::vector<SupportDefinition>& supports,
+                                               const TopoDS_Shape* footprintShapeMm = nullptr);
 
 } // namespace steplens::slm::support
