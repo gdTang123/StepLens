@@ -1,9 +1,11 @@
-# WP-HOOK：停靠面板框架、成形缸参考显示、工艺层叠加通道；第一刀只读 AABB 适配器。
+# WP-HOOK：停靠面板框架、成形缸参考显示、工艺层叠加通道；只读 AABB / 形体拷贝适配器。
 steplens_add_module(slm_ui
     ProcessOverlayChannel.cpp
     ProcessOverlayChannel.h
     OpenedDocumentAabb.cpp
     OpenedDocumentAabb.h
+    OpenedDocumentShape.cpp
+    OpenedDocumentShape.h
     SlmWorkbenchPanel.cpp
     SlmWorkbenchPanel.h)
 target_link_libraries(steplens_slm_ui PUBLIC

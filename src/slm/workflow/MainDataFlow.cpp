@@ -53,6 +53,7 @@ void MainDataFlow::reset() {
     m_forceSecondEnvelopeFail = false;
     m_forceSecondInterference = false;
     m_forceSliceEmpty = false;
+    m_placedShapeMm.Nullify();
 }
 
 void MainDataFlow::configureDefaultSyntheticFixture() {
@@ -60,6 +61,7 @@ void MainDataFlow::configureDefaultSyntheticFixture() {
     m_localBox = layout::makeBoxFromOrigin(40.0, 4.0, 4.0);
     m_pose.translation = {10.0, 10.0, 5.0};
     m_pose.yawRadians = 0.0;
+    m_placedShapeMm.Nullify();
     m_partId = "first-pass-fixture";
     m_sourcePath.clear();
     m_sourceFormat.clear();
@@ -75,6 +77,7 @@ void MainDataFlow::configureFromOpenedAabbMm(OpenedAabbFlowConfig config) {
     m_openedSource = true;
     m_localBox = config.localBoxMm;
     m_pose = config.pose;
+    m_placedShapeMm = std::move(config.placedShapeMm);
     m_partId = config.partId.empty() ? std::string("opened-step") : std::move(config.partId);
     if (m_partId == "first-pass-fixture") {
         m_partId = "opened-step";
@@ -138,8 +141,16 @@ bool MainDataFlow::openedAabbSourceConfigured() const noexcept {
     return m_openedSource;
 }
 
+bool MainDataFlow::openedShapeConfigured() const noexcept {
+    return m_openedSource && !m_placedShapeMm.IsNull();
+}
+
 layout::PlacedPart MainDataFlow::configuredFirstPassPart() const {
     return makeFirstPassPart();
+}
+
+const slice::SlicePreview& MainDataFlow::slicePreview() const noexcept {
+    return m_slice;
 }
 
 layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
@@ -249,18 +260,31 @@ void MainDataFlow::prepareTaskPackRoles() {
 bool MainDataFlow::runSliceAndPack() {
     m_slice.clear();
     if (m_forceSliceEmpty) {
+        // 测试夹具：空层（合成 AABB 棱柱路径保留）。
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.0}, {30.0, 20.0, 0.12}});
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.30}, {30.0, 20.0, 0.42}});
+    } else if (!m_placedShapeMm.IsNull()) {
+        // opened：切已摆放毫米形体，不是第二遍补偿世界 AABB，也不是补偿网格。
+        m_slice.setPlacedShapeMm(m_placedShapeMm);
     } else {
+        // 合成夹具 / 未接入形体：第二遍世界 AABB 矩形层（支撑仍由此 AABB 生成，见 prepareTaskPackRoles）。
         const layout::PlacedPart second = makeSecondPassPart();
         const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
         m_slice.addSolidPrism(world);
     }
     m_slice.rebuildLayers();
     const auto sliceCheck = m_slice.check();
-    record(FlowStage::SlicePreview, sliceCheck.mayExport(),
-           sliceCheck.message + "; layer_thickness_mm=" +
-               std::to_string(ProcessWindowRecord::layerThicknessMm()) + "; not-machine-ready-slice");
+    {
+        std::ostringstream note;
+        note << sliceCheck.message << "; layer_thickness_mm=" << ProcessWindowRecord::layerThicknessMm()
+             << "; layer_merge=none; not-machine-ready-slice; not-CLI; not-SLC; not-MakeStar-executable"
+             << "; not-real-mesh-two-pass; not-LOCK-ARCH-1-or-3-unconditional-close"
+             << "; slice-opens-part-not-compensation"
+             << "; source="
+             << (m_slice.hasPlacedShapeMm() ? "opened-brep-horizontal-section"
+                                            : "synthetic-or-second-pass-aabb-prism");
+        record(FlowStage::SlicePreview, sliceCheck.mayExport(), note.str());
+    }
     if (!sliceCheck.mayExport()) {
         m_mayExport = false;
         return false;
@@ -373,11 +397,15 @@ std::string MainDataFlow::serializeTrace() const {
     std::ostringstream out;
     out << "steplens-slm-workflow-v1\n";
     out << "status=unverified;not-machine-ready;not-build-package;not-FAR;not-CLI;not-SLC;"
-           "not-MakeStar-executable\n";
+           "not-MakeStar-executable;not-real-mesh-two-pass;"
+           "not-LOCK-ARCH-1-or-3-unconditional-close\n";
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
-           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close\n";
+           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
+           "slice-opens-part-not-compensation;support-from-second-pass-world-aabb;"
+           "solver-cantilever-rect-along-x;compensation-centerline-loft\n";
     out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
+    out << "opened_shape_source=" << (openedShapeConfigured() ? 1 : 0) << "\n";
     out << "first_pass_part_id=" << m_partId << "\n";
     out << "release_separate=" << (m_releaseWasSeparate ? 1 : 0) << "\n";
     out << "uniform_scale_in_delivery=" << (m_uniformScaleInDelivery ? 1 : 0) << "\n";
@@ -398,8 +426,9 @@ std::vector<std::uint8_t> MainDataFlow::serializeFirstPassSourceSummary() const 
     std::ostringstream out;
     out << "steplens-slm-first-pass-source-v1\n";
     out << "status=unverified;not-machine-ready;not-build-package;not-real-mesh-two-pass;"
-           "not-LOCK-ARCH-1-or-3-unconditional-close\n";
+           "not-LOCK-ARCH-1-or-3-unconditional-close;slice-opens-part-not-compensation\n";
     out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
+    out << "opened_shape_source=" << (openedShapeConfigured() ? 1 : 0) << "\n";
     out << "part_id=" << first.id << "\n";
     out << "open_format=" << m_sourceFormat << "\n";
     {
@@ -451,6 +480,13 @@ SaveOutcome MainDataFlow::saveTaskPackDirectory(const TaskSession& session,
             saveFirstPassSourceSummaryAs(session, directory / "first-pass-source-aabb.txt");
         if (summary.reason != SaveRejectReason::Ok) {
             return summary;
+        }
+        if (openedShapeConfigured()) {
+            const SaveOutcome sliceSide = session.saveProcessResultAs(
+                directory / "slice-preview-opened-brep.txt", m_slice.serializePreviewRecord());
+            if (sliceSide.reason != SaveRejectReason::Ok) {
+                return sliceSide;
+            }
         }
     }
     return outcome;

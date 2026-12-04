@@ -4,6 +4,8 @@
 #include "slm/geom/BuildEnvelope.h"
 #include "slm/slice/SliceTypes.h"
 
+#include <TopoDS_Shape.hxx>
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -14,6 +16,7 @@ namespace steplens::slm::slice {
 
 // 第一期内部切片预览与校核。未验证；非上机层片；非 CLI/SLC；非 MakeStar 可执行文件。
 // 不做层合并；层厚取自 ProcessWindowRecord::layerThicknessMm()（0.06 mm）。
+// opened 路径可持有成形板系毫米形体拷贝并做 B-Rep 水平截面；合成对照仍用 AABB 棱柱。
 class SlicePreview {
 public:
     [[nodiscard]] static constexpr const char* deviceId() noexcept {
@@ -24,6 +27,11 @@ public:
 
     // 加入合成实心棱柱（固定位姿夹具）。可叠加多段以构造 Z 向间隙（空层）。
     void addSolidPrism(layout::WorldAabbMm worldBox);
+
+    // opened 路径：设置已摆放毫米形体拷贝。与棱柱互斥；验收路径不得静默退回矩形。
+    void setPlacedShapeMm(TopoDS_Shape shapeMm);
+    void clearPlacedShapeMm();
+    [[nodiscard]] bool hasPlacedShapeMm() const noexcept;
 
     // 测试夹具：强制某一层截面为明显断开（未闭合轮廓）。
     void setForceBrokenContourOnLayer(int layerIndex);
@@ -37,6 +45,12 @@ public:
     [[nodiscard]] const std::vector<SliceLayer>& layers() const noexcept;
     [[nodiscard]] const SliceLayer* layerAt(std::size_t index) const noexcept;
 
+    // 当前切片几何的世界 AABB（棱柱并集或形体包围盒）。
+    [[nodiscard]] layout::WorldAabbMm overallAabb() const;
+
+    // 仅包络尺寸/范围校核（可不依赖层序），用于避免顶满件先生成数千层。
+    [[nodiscard]] SliceCheckResult checkEnvelopeOnly() const;
+
     [[nodiscard]] SliceCheckResult check() const;
 
     [[nodiscard]] std::vector<std::uint8_t> serializePreviewRecord() const;
@@ -46,11 +60,14 @@ public:
                                                    const std::filesystem::path& target) const;
 
 private:
-    [[nodiscard]] layout::WorldAabbMm overallAabb() const;
     [[nodiscard]] SliceContour rectangleContour(const layout::WorldAabbMm& box) const;
     [[nodiscard]] SliceContour brokenContour(const layout::WorldAabbMm& box) const;
+    void rebuildLayersFromPrisms();
+    void rebuildLayersFromPlacedShape();
+    [[nodiscard]] std::vector<SliceContour> sectionContoursAtZ(double zMidMm) const;
 
     std::vector<SolidPrismMm> m_solids;
+    TopoDS_Shape m_placedShapeMm;
     std::vector<SliceLayer> m_layers;
     int m_forceBrokenLayer = -1;
 };

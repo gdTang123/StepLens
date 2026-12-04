@@ -37,10 +37,29 @@ void ProcessOverlayChannel::bindOpenedDocumentAabb(OpenedDocumentAabbResult summ
 
 void ProcessOverlayChannel::clearOpenedDocumentAabb() {
     m_openedAabb.reset();
+    m_openedShapeMm.Nullify();
 }
 
 const std::optional<OpenedDocumentAabbResult>& ProcessOverlayChannel::openedDocumentAabb() const noexcept {
     return m_openedAabb;
+}
+
+void ProcessOverlayChannel::bindOpenedDocumentShape(OpenedDocumentShapeResult summary) {
+    m_openedAabb = std::move(summary.aabb);
+    m_openedShapeMm = std::move(summary.placedShapeMm);
+}
+
+void ProcessOverlayChannel::clearOpenedDocumentShape() {
+    m_openedAabb.reset();
+    m_openedShapeMm.Nullify();
+}
+
+bool ProcessOverlayChannel::hasOpenedDocumentShapeMm() const noexcept {
+    return !m_openedShapeMm.IsNull();
+}
+
+const TopoDS_Shape& ProcessOverlayChannel::openedDocumentShapeMm() const noexcept {
+    return m_openedShapeMm;
 }
 
 void ProcessOverlayChannel::setEnvelopeReferenceVisible(bool visible) {
