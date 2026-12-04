@@ -8,6 +8,7 @@
 #include "slm/deform/DeformPrediction.h"
 #include "slm/deform/DeformTypes.h"
 #include "slm/ui/OpenedDocumentAabb.h"
+#include "slm/ui/OpenedDocumentShape.h"
 #include "slm/workflow/MainDataFlow.h"
 
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -125,7 +126,8 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
 
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
-    const auto extracted = steplens::slm::ui::extractOpenedDocumentAabbMm(
+    // D1：opened 须携带工艺形体；不可再只配 AABB 并切第二遍世界 AABB。
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
         *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
     ASSERT_TRUE(extracted.has_value());
 
@@ -133,17 +135,19 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
-    cfg.localBoxMm = extracted->localBoxMm;
-    cfg.pose = extracted->suggestedPose;
-    cfg.partId = extracted->partId;
+    cfg.localBoxMm = extracted->aabb.localBoxMm;
+    cfg.pose = extracted->aabb.suggestedPose;
+    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.partId = extracted->aabb.partId;
     cfg.sourcePath = original;
     cfg.openFormat = "step";
     cfg.checksum = *checksumBefore;
-    cfg.rotationLimitNote = extracted->rotationLimitNote;
+    cfg.rotationLimitNote = extracted->aabb.rotationLimitNote;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
     ASSERT_TRUE(flow.openedAabbSourceConfigured());
+    ASSERT_TRUE(flow.openedShapeConfigured());
     const auto first = flow.configuredFirstPassPart();
     EXPECT_EQ(first.id, "opened-step");
     EXPECT_NE(first.id, "first-pass-fixture");
@@ -232,23 +236,25 @@ TEST(SlmOpenedAabbMainDataFlow, IgesOpenedPathWithLiftSucceeds) {
     ASSERT_TRUE(writeBoxIges(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
-    const auto extracted = steplens::slm::ui::extractOpenedDocumentAabbMm(
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
         *model, std::nullopt, original, "iges", steplens::slm::ui::kDefaultOpenedLiftZMm);
     ASSERT_TRUE(extracted.has_value());
     auto session = steplens::slm::TaskSession::openOriginal(original, "iges");
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
-    cfg.localBoxMm = extracted->localBoxMm;
-    cfg.pose = extracted->suggestedPose;
-    cfg.partId = extracted->partId;
+    cfg.localBoxMm = extracted->aabb.localBoxMm;
+    cfg.pose = extracted->aabb.suggestedPose;
+    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.partId = extracted->aabb.partId;
     cfg.sourcePath = original;
     cfg.openFormat = "iges";
     cfg.checksum = session->original().checksum;
-    cfg.rotationLimitNote = extracted->rotationLimitNote;
+    cfg.rotationLimitNote = extracted->aabb.rotationLimitNote;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
+    ASSERT_TRUE(flow.openedShapeConfigured());
     ASSERT_TRUE(flow.runMainPath());
     EXPECT_EQ(flow.configuredFirstPassPart().id, "opened-iges");
     ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);

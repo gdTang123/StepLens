@@ -259,15 +259,24 @@ void MainDataFlow::prepareTaskPackRoles() {
 
 bool MainDataFlow::runSliceAndPack() {
     m_slice.clear();
+    // D1：opened 已标记但工艺形体为空时，禁止静默退回第二遍世界 AABB 矩形层。
+    if (m_openedSource && m_placedShapeMm.IsNull()) {
+        record(FlowStage::SlicePreview, false,
+               "opened-without-placed-shape;d1-reject;not-second-pass-aabb-prism;"
+               "not-machine-ready-slice;not-real-mesh-two-pass;"
+               "not-LOCK-ARCH-1-or-3-unconditional-close;slice-opens-part-not-compensation");
+        m_mayExport = false;
+        return false;
+    }
     if (m_forceSliceEmpty) {
-        // 测试夹具：空层（合成 AABB 棱柱路径保留）。
+        // 测试夹具：空层（仅合成 AABB 棱柱路径；opened 已在上方闭门）。
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.0}, {30.0, 20.0, 0.12}});
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.30}, {30.0, 20.0, 0.42}});
     } else if (!m_placedShapeMm.IsNull()) {
         // opened：切已摆放毫米形体，不是第二遍补偿世界 AABB，也不是补偿网格。
         m_slice.setPlacedShapeMm(m_placedShapeMm);
     } else {
-        // 合成夹具 / 未接入形体：第二遍世界 AABB 矩形层（支撑仍由此 AABB 生成，见 prepareTaskPackRoles）。
+        // 合成夹具（m_openedSource==false）：第二遍世界 AABB 矩形层。
         const layout::PlacedPart second = makeSecondPassPart();
         const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
         m_slice.addSolidPrism(world);
