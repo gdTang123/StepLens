@@ -5,19 +5,26 @@
 #include "model/DocumentRelease.h"
 #include "slm/common/Checksum.h"
 #include "slm/common/TaskSession.h"
+#include "slm/export/AsciiStlWriter.h"
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportCheck.h"
 #include "slm/support/SupportPlan.h"
 #include "slm/ui/OpenedDocumentShape.h"
 #include "slm/workflow/MainDataFlow.h"
 
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <Bnd_Box.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <STEPControl_Writer.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
 #include <algorithm>
 #include <chrono>
@@ -172,9 +179,16 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
     EXPECT_EQ(readBytes(original), bytesBefore);
 
+    const auto& support2 = flow.secondPassSupportPlan();
+    EXPECT_TRUE(support2.loftBodyContact());
+    EXPECT_TRUE(support2.hasPlacedFixtureShapeMm());
+    ASSERT_GE(support2.exportableSupports().size(), 1u);
+    EXPECT_TRUE(support2.check().mayExport());
+
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("placed-shape-face-contact"), std::string::npos);
     EXPECT_NE(trace.find("loft-body-contact"), std::string::npos);
+    EXPECT_NE(trace.find("second-layout-support-check"), std::string::npos);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -271,30 +285,44 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
     ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
     ASSERT_TRUE(std::filesystem::is_regular_file(packDir / "support.stl"));
 
-    const auto pose = flow.configuredFirstPassPart().pose;
-    const double cx = pose.translation.x;
-    const double cy = pose.translation.y;
+    const auto first = flow.configuredFirstPassPart();
+    const double cx = first.pose.translation.x + 0.5 * (first.localBox.min.x + first.localBox.max.x);
+    const double cy = first.pose.translation.y + 0.5 * (first.localBox.min.y + first.localBox.max.y);
     constexpr double kRadius = 5.0;
 
+    // 第一遍：流外平行 SupportPlan 证明圆内接触（不得单独充当任务包已闭合）。
     steplens::slm::support::SupportPlan probe;
-    probe.setFixturePart(flow.configuredFirstPassPart());
+    probe.setFixturePart(first);
     probe.setPlacedFixtureShapeMm(extracted->placedShapeMm);
     ASSERT_EQ(probe.generateEditableSupports(), 1u);
-    const auto& sup = probe.supports().front();
-    const steplens::slm::layout::Vec3Mm topCorners[4] = {
-        {sup.localBox.min.x, sup.localBox.min.y, sup.localBox.max.z},
-        {sup.localBox.max.x, sup.localBox.min.y, sup.localBox.max.z},
-        {sup.localBox.max.x, sup.localBox.max.y, sup.localBox.max.z},
-        {sup.localBox.min.x, sup.localBox.max.y, sup.localBox.max.z},
-    };
-    for (const auto& lc : topCorners) {
-        const auto w = steplens::slm::layout::transformLocalPointYaw(lc, sup.pose);
+    for (const auto& lc : {steplens::slm::layout::Vec3Mm{probe.supports().front().localBox.min.x,
+                                                         probe.supports().front().localBox.min.y,
+                                                         probe.supports().front().localBox.max.z},
+                           steplens::slm::layout::Vec3Mm{probe.supports().front().localBox.max.x,
+                                                         probe.supports().front().localBox.min.y,
+                                                         probe.supports().front().localBox.max.z},
+                           steplens::slm::layout::Vec3Mm{probe.supports().front().localBox.max.x,
+                                                         probe.supports().front().localBox.max.y,
+                                                         probe.supports().front().localBox.max.z},
+                           steplens::slm::layout::Vec3Mm{probe.supports().front().localBox.min.x,
+                                                         probe.supports().front().localBox.max.y,
+                                                         probe.supports().front().localBox.max.z}}) {
+        const auto w = steplens::slm::layout::transformLocalPointYaw(lc, probe.supports().front().pose);
         EXPECT_LE(std::hypot(w.x - cx, w.y - cy), kRadius + 1e-3);
     }
 
-    // 任务包 support.stl 跟第二遍未抑制支撑（放样体接触），不得写成圆柱世界 AABB 底面矩形整柱。
-    const auto cylWorld =
-        steplens::slm::layout::worldAabbFromLocalYaw(flow.configuredFirstPassPart().localBox, pose);
+    // D3：任务包须跟第二遍；排除「补偿/放样体世界 AABB 整柱」（旧 setRoleBox），并核顶面在放样轮廓内。
+    const auto& support2 = flow.secondPassSupportPlan();
+    ASSERT_TRUE(support2.loftBodyContact());
+    ASSERT_GE(support2.exportableSupports().size(), 1u);
+    const auto loftPart = support2.fixturePart();
+    ASSERT_TRUE(loftPart.has_value());
+    const auto loftWorld = steplens::slm::layout::worldAabbFromLocalYaw(loftPart->localBox, loftPart->pose);
+    // 旧 setRoleBox(补偿世界 AABB 柱)：z 从 0 接到放样世界 zmin，XY=放样世界 AABB。
+    steplens::slm::layout::WorldAabbMm oldRoleBoxColumn = loftWorld;
+    oldRoleBoxColumn.min.z = 0.0;
+    oldRoleBoxColumn.max.z = loftWorld.min.z;
+
     const auto verts = parseStlVertices(packDir / "support.stl");
     ASSERT_FALSE(verts.empty());
     double zTop = verts.front().z;
@@ -311,18 +339,87 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
         minY = std::min(minY, v.y);
         maxY = std::max(maxY, v.y);
     }
-    const bool matchesCylAabbColumn =
-        std::abs(minX - cylWorld.min.x) <= 0.2 && std::abs(maxX - cylWorld.max.x) <= 0.2 &&
-        std::abs(minY - cylWorld.min.y) <= 0.2 && std::abs(maxY - cylWorld.max.y) <= 0.2 &&
-        std::abs(zBot) <= 0.2 && std::abs(zTop - cylWorld.min.z) <= 0.2;
-    EXPECT_FALSE(matchesCylAabbColumn);
-    EXPECT_NE(flow.serializeTrace().find("loft-body-contact"), std::string::npos);
-    (void)cx;
-    (void)cy;
-    (void)kRadius;
+    const bool matchesCompensationAabbColumn =
+        std::abs(minX - oldRoleBoxColumn.min.x) <= 0.25 && std::abs(maxX - oldRoleBoxColumn.max.x) <= 0.25 &&
+        std::abs(minY - oldRoleBoxColumn.min.y) <= 0.25 && std::abs(maxY - oldRoleBoxColumn.max.y) <= 0.25 &&
+        std::abs(zBot) <= 0.25 && std::abs(zTop - oldRoleBoxColumn.max.z) <= 0.25;
+    EXPECT_FALSE(matchesCompensationAabbColumn);
+
+    int topCount = 0;
+    for (const auto& v : verts) {
+        if (std::abs(v.z - zTop) > 1e-3) {
+            continue;
+        }
+        ++topCount;
+        EXPECT_TRUE(pointInRotatedRect(v.x, v.y, loftPart->localBox, loftPart->pose, 0.35));
+    }
+    EXPECT_GE(topCount, 4);
+
+    // 流内第二遍支撑顶面亦须落在放样局部盒（过程几何底面矩形）内。
+    const auto& s2 = support2.exportableSupports().front();
+    for (const auto& lc :
+         {steplens::slm::layout::Vec3Mm{s2.localBox.min.x, s2.localBox.min.y, s2.localBox.max.z},
+          steplens::slm::layout::Vec3Mm{s2.localBox.max.x, s2.localBox.min.y, s2.localBox.max.z},
+          steplens::slm::layout::Vec3Mm{s2.localBox.max.x, s2.localBox.max.y, s2.localBox.max.z},
+          steplens::slm::layout::Vec3Mm{s2.localBox.min.x, s2.localBox.max.y, s2.localBox.max.z}}) {
+        const auto w = steplens::slm::layout::transformLocalPointYaw(lc, s2.pose);
+        EXPECT_TRUE(pointInRotatedRect(w.x, w.y, loftPart->localBox, loftPart->pose, 1e-3));
+    }
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
+TEST(SlmOpenedShapeSupportMainDataFlow, ProcessOutlineNotAabbMakeBoxFalsifiable) {
+    // D1 可证伪：过程轮廓（圆柱）≠ 其局部 AABB。旧 MakeBox(AABB) 上「贴满底面」棱柱过闸，
+    // 对圆柱足迹失败；对圆柱面接触生成的 40% 棱柱通过。不得把底面巧合写成已闭合。
+    constexpr double kRadius = 5.0;
+    constexpr double kHeight = 30.0;
+    constexpr double kLift = 5.0;
+    TopoDS_Shape cyl =
+        BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), kRadius, kHeight)
+            .Shape();
+    gp_Trsf tr;
+    tr.SetTranslation(gp_Vec(40.0, 40.0, kLift));
+    BRepBuilderAPI_Transform placedXform(cyl, tr, Standard_True);
+    const TopoDS_Shape placedCyl = placedXform.Shape();
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "process-cyl";
+    part.localBox =
+        steplens::slm::layout::LocalAabbMm{{-kRadius, -kRadius, 0.0}, {kRadius, kRadius, kHeight}};
+    part.pose.translation = {40.0, 40.0, kLift};
+    part.pose.yawRadians = 0.0;
+
+    const auto partWorld = steplens::slm::layout::worldAabbFromLocalYaw(part.localBox, part.pose);
+    TopoDS_Shape aabbBox =
+        BRepPrimAPI_MakeBox(gp_Pnt(part.localBox.min.x, part.localBox.min.y, part.localBox.min.z),
+                            part.localBox.sizeX(), part.localBox.sizeY(), part.localBox.sizeZ())
+            .Shape();
+    BRepBuilderAPI_Transform placedBoxXform(aabbBox, tr, Standard_True);
+    const TopoDS_Shape placedAabbBox = placedBoxXform.Shape();
+
+    // 旧：贴满 AABB 底面的棱柱（类似 setRoleBox/MakeBox 整柱截面）——对 AABB 盒可过，对圆柱失败。
+    steplens::slm::support::SupportDefinition fullAabbFootprint;
+    fullAabbFootprint.id = "full-aabb";
+    fullAabbFootprint.localBox = steplens::slm::layout::makeBoxFromOrigin(
+        part.localBox.sizeX(), part.localBox.sizeY(), partWorld.min.z);
+    fullAabbFootprint.pose.translation = {partWorld.min.x, partWorld.min.y, 0.0};
+    fullAabbFootprint.pose.yawRadians = 0.0;
+    const auto onBox = steplens::slm::support::checkSupports(steplens::slm::support::SupportPlan::deviceId(),
+                                                             part, {fullAabbFootprint}, &placedAabbBox);
+    EXPECT_TRUE(onBox.mayExport());
+    const auto onCyl = steplens::slm::support::checkSupports(steplens::slm::support::SupportPlan::deviceId(),
+                                                             part, {fullAabbFootprint}, &placedCyl);
+    EXPECT_FALSE(onCyl.mayExport());
+    EXPECT_EQ(onCyl.status, steplens::slm::support::SupportCheckStatus::FootprintFailed);
+
+    // 新：对圆柱过程几何面接触生成 → 通过。
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(placedCyl);
+    ASSERT_EQ(plan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(plan.check().mayExport());
 }
 
 TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
@@ -332,6 +429,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
     EXPECT_EQ(flow.configuredFirstPassPart().id, "first-pass-fixture");
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("synthetic-world-aabb-prism"), std::string::npos);
+    // D2：合成成功路径页眉不得含 loft-body-contact。
+    EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
+    EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
 }
 
 TEST(SlmOpenedShapeSupportMainDataFlow, OpenedWithoutShapeRejectsAtFirstSupport) {
@@ -345,5 +445,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, OpenedWithoutShapeRejectsAtFirstSupport)
     flow.configureFromOpenedAabbMm(std::move(cfg));
     EXPECT_FALSE(flow.runMainPath());
     EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::FirstSupport, false));
-    EXPECT_NE(flow.serializeTrace().find("support-reject"), std::string::npos);
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("support-reject"), std::string::npos);
+    // D2：FirstSupport 即失败时页眉不得含 loft-body-contact。
+    EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
+    EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
 }

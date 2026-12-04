@@ -84,6 +84,9 @@ public:
     [[nodiscard]] bool openedShapeConfigured() const noexcept;
     [[nodiscard]] layout::PlacedPart configuredFirstPassPart() const;
 
+    // 只读第二遍支撑计划（供测例观察放样体面接触，非 GUI）。
+    [[nodiscard]] const support::SupportPlan& secondPassSupportPlan() const noexcept;
+
     // 只读切片结果，供无头测例观察。不做 GUI 切片面板。
     [[nodiscard]] const slice::SlicePreview& slicePreview() const noexcept;
 

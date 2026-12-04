@@ -6,8 +6,15 @@
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
-#include <BRepPrimAPI_MakeBox.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Shell.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
@@ -45,23 +52,68 @@ const char* stageName(FlowStage stage) {
     return "unknown";
 }
 
-// 由局部 AABB + RigidPoseMm 构造已摆放毫米实体（供第二遍放样体接触；非真实补偿网格）。
-TopoDS_Shape placedSolidFromLocalAabb(const layout::LocalAabbMm& local, const layout::RigidPoseMm& pose) {
-    const double dx = local.sizeX();
-    const double dy = local.sizeY();
-    const double dz = local.sizeZ();
-    if (!(dx > 0.0) || !(dy > 0.0) || !(dz > 0.0)) {
+// 将局部系实体先拷贝再施加 RigidPoseMm（不与调用方共享 TShape）。
+TopoDS_Shape copyAndPlaceMm(const TopoDS_Shape& localShape, const layout::RigidPoseMm& pose) {
+    if (localShape.IsNull()) {
         return {};
     }
-    TopoDS_Shape box = BRepPrimAPI_MakeBox(gp_Pnt(local.min.x, local.min.y, local.min.z), dx, dy, dz).Shape();
+    BRepBuilderAPI_Copy copier(localShape);
+    TopoDS_Shape copied = copier.Shape();
+    if (copied.IsNull()) {
+        return {};
+    }
     gp_Trsf rotate;
     if (std::abs(pose.yawRadians) > 1e-15) {
         rotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), pose.yawRadians);
     }
     gp_Trsf translate;
     translate.SetTranslation(gp_Vec(pose.translation.x, pose.translation.y, pose.translation.z));
-    BRepBuilderAPI_Transform placed(box, translate.Multiplied(rotate), Standard_True);
+    BRepBuilderAPI_Transform placed(copied, translate.Multiplied(rotate), Standard_True);
     return placed.Shape();
+}
+
+// 由 loftTopCenterlinePrism 同构三角面缝成实体（过程几何本身，非局部/世界 AABB 重建盒）。
+TopoDS_Shape solidFromLoftCenterlinePrismTriangles(const std::vector<export_::StlTriangle>& tris) {
+    if (tris.empty()) {
+        return {};
+    }
+    BRepBuilderAPI_Sewing sewer(1.0e-4);
+    for (const export_::StlTriangle& t : tris) {
+        BRepBuilderAPI_MakePolygon poly(gp_Pnt(t.a.x, t.a.y, t.a.z), gp_Pnt(t.b.x, t.b.y, t.b.z),
+                                        gp_Pnt(t.c.x, t.c.y, t.c.z), Standard_True);
+        if (!poly.IsDone()) {
+            continue;
+        }
+        BRepBuilderAPI_MakeFace face(poly.Wire(), Standard_True);
+        if (!face.IsDone()) {
+            continue;
+        }
+        sewer.Add(face.Face());
+    }
+    sewer.Perform();
+    const TopoDS_Shape sewn = sewer.SewedShape();
+    if (sewn.IsNull()) {
+        return {};
+    }
+    if (sewn.ShapeType() == TopAbs_SOLID) {
+        return sewn;
+    }
+    TopExp_Explorer shellIt(sewn, TopAbs_SHELL);
+    if (!shellIt.More()) {
+        return {};
+    }
+    BRepBuilderAPI_MakeSolid solidMaker(TopoDS::Shell(shellIt.Current()));
+    if (!solidMaker.IsDone()) {
+        return {};
+    }
+    return solidMaker.Shape();
+}
+
+// 已摆放的中线放样过程几何：先由 loft 三角形构实体，再拷贝+位姿。
+TopoDS_Shape placedLoftCenterlinePrismSolidMm(const std::vector<export_::StlTriangle>& localLoftTris,
+                                              const layout::RigidPoseMm& pose) {
+    const TopoDS_Shape localSolid = solidFromLoftCenterlinePrismTriangles(localLoftTris);
+    return copyAndPlaceMm(localSolid, pose);
 }
 
 std::vector<export_::StlTriangle> trianglesForSupportPrism(const support::SupportDefinition& support) {
@@ -216,6 +268,10 @@ layout::PlacedPart MainDataFlow::configuredFirstPassPart() const {
     return makeFirstPassPart();
 }
 
+const support::SupportPlan& MainDataFlow::secondPassSupportPlan() const noexcept {
+    return m_support2;
+}
+
 const slice::SlicePreview& MainDataFlow::slicePreview() const noexcept {
     return m_slice;
 }
@@ -265,11 +321,24 @@ bool MainDataFlow::runSecondPassChecks() {
     const auto layoutCheck = m_layout2.check();
 
     m_support2.setFixturePart(second);
+    bool loftBodyReady = false;
     if (m_openedSource) {
-        // 第二遍 opened：对中线放样体外形做面接触（过程几何，非真实补偿网格）。
-        const TopoDS_Shape loftSolid = placedSolidFromLocalAabb(second.localBox, second.pose);
+        // 第二遍 opened：对 loftTopCenterlinePrism 过程几何本身做面接触（非局部/世界 AABB 重建盒；
+        // 非真实补偿网格支撑）。构体失败不得静默退 AABB。
+        const std::vector<export_::StlTriangle> loftTris = makeCompensationLoftTriangles();
+        const TopoDS_Shape loftSolid = placedLoftCenterlinePrismSolidMm(loftTris, second.pose);
+        if (loftSolid.IsNull()) {
+            std::ostringstream note;
+            note << "layout=" << (layoutCheck.mayExport() ? "pass" : "fail")
+                 << "; support=fail; loft-solid-build-failed;not-aabb-fallback;"
+                    "not-real-compensation-mesh-support;editable-adjust-available;not-full-auto-regen";
+            record(FlowStage::SecondLayoutSupportCheck, false, note.str());
+            m_secondPassOk = false;
+            return false;
+        }
         m_support2.setPlacedFixtureShapeMm(loftSolid);
         m_support2.setLoftBodyContact(true);
+        loftBodyReady = true;
     } else {
         m_support2.clearPlacedFixtureShapeMm();
     }
@@ -282,7 +351,7 @@ bool MainDataFlow::runSecondPassChecks() {
     if (m_forceSecondInterference && m_support2.supportCount() > 0) {
         const std::string id = m_support2.supports().front().id;
         layout::RigidPoseMm pose = m_support2.supports().front().pose;
-        // 明显穿入零件（超出附着带）。
+        // 明显穿入零件（超出接触/附着带）。
         (void)m_support2.setGeometry(id, layout::makeBoxFromOrigin(16.0, 4.0, m_partTz + 20.0), pose);
     }
 
@@ -295,7 +364,7 @@ bool MainDataFlow::runSecondPassChecks() {
     std::ostringstream note;
     note << "layout=" << (layoutOk ? "pass" : "fail") << "; support=" << (supportOk ? "pass" : "fail")
          << "; editable-adjust-available;not-full-auto-regen";
-    if (m_openedSource) {
+    if (loftBodyReady) {
         note << "; loft-body-contact;not-real-compensation-mesh-support;"
                 "contact-loft-outline-not-loft-world-aabb";
     }
@@ -538,8 +607,13 @@ std::string MainDataFlow::serializeTrace() const {
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
            "slice-opens-part-not-compensation;support-opened-face-contact;"
-           "loft-body-contact;not-real-compensation-mesh-support;"
-           "solver-cantilever-rect-along-x;compensation-centerline-loft\n";
+           "solver-cantilever-rect-along-x;compensation-centerline-loft";
+    // D2：仅当 opened 第二遍确实走了放样体面接触时写入 loft 字样。
+    if (m_support2.loftBodyContact() && m_support2.hasPlacedFixtureShapeMm()) {
+        out << ";loft-body-contact;not-real-compensation-mesh-support;"
+               "contact-loft-outline-not-loft-world-aabb";
+    }
+    out << "\n";
     out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
     out << "opened_shape_source=" << (openedShapeConfigured() ? 1 : 0) << "\n";
     out << "first_pass_part_id=" << m_partId << "\n";
