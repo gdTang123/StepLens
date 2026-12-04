@@ -9,6 +9,8 @@
 #include "slm/slice/SlicePreview.h"
 #include "slm/support/SupportPlan.h"
 
+#include <TopoDS_Shape.hxx>
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -34,11 +36,12 @@ struct FlowStepRecord {
     std::string note;
 };
 
-// 已打开 STEP/IGES 的毫米 AABB 第一遍来源配置（第一刀）。
-// 不是真实网格两遍贯通；不闭合 LOCK-ARCH 第 1/第 3 项。
+// 已打开 STEP/IGES 的毫米 AABB + 可选成形板系形体拷贝（先拷贝再变换）。
+// 有形体时切片走 B-Rep 水平截面；不是真实网格两遍贯通；不闭合 LOCK-ARCH 第 1/第 3 项。
 struct OpenedAabbFlowConfig {
     layout::LocalAabbMm localBoxMm;
     layout::RigidPoseMm pose;
+    TopoDS_Shape placedShapeMm; // 可空；非空则 opened 切片不再用第二遍 AABB 矩形层
     std::string partId;
     std::filesystem::path sourcePath;
     std::string openFormat;
@@ -52,10 +55,10 @@ class MainDataFlow {
 public:
     void reset();
 
-    // 合成夹具默认配置（固定位姿盒体 + 悬臂预测）。
+    // 合成夹具默认配置（固定位姿盒体 + 悬臂预测）。切片仍走 AABB 矩形层。
     void configureDefaultSyntheticFixture();
 
-    // 真实已打开文档 AABB（毫米）+ 显式刚体位姿；零件 id 不得为 first-pass-fixture。
+    // 真实已打开文档 AABB（毫米）+ 显式刚体位姿 + 可选毫米形体拷贝；零件 id 不得为 first-pass-fixture。
     void configureFromOpenedAabbMm(OpenedAabbFlowConfig config);
 
     // 测试闸门注入（非 GUI）。
@@ -78,7 +81,11 @@ public:
     [[nodiscard]] bool mayExport() const noexcept;
     [[nodiscard]] bool hasStage(FlowStage stage, bool requireOk) const noexcept;
     [[nodiscard]] bool openedAabbSourceConfigured() const noexcept;
+    [[nodiscard]] bool openedShapeConfigured() const noexcept;
     [[nodiscard]] layout::PlacedPart configuredFirstPassPart() const;
+
+    // 只读切片结果，供无头测例观察。不做 GUI 切片面板。
+    [[nodiscard]] const slice::SlicePreview& slicePreview() const noexcept;
 
     [[nodiscard]] std::string serializeTrace() const;
     [[nodiscard]] std::vector<std::uint8_t> serializeFirstPassSourceSummary() const;
@@ -122,6 +129,7 @@ private:
     bool m_openedSource = false;
     layout::LocalAabbMm m_localBox{{0.0, 0.0, 0.0}, {40.0, 4.0, 4.0}};
     layout::RigidPoseMm m_pose{{10.0, 10.0, 5.0}, 0.0};
+    TopoDS_Shape m_placedShapeMm;
     std::string m_partId = "first-pass-fixture";
     std::filesystem::path m_sourcePath;
     std::string m_sourceFormat;

@@ -1,6 +1,7 @@
 add_executable(steplens_slm_workflow_tests
     MainDataFlowTest.cpp
-    OpenedAabbMainDataFlowTest.cpp)
+    OpenedAabbMainDataFlowTest.cpp
+    OpenedShapeSliceMainDataFlowTest.cpp)
 target_include_directories(steplens_slm_workflow_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(steplens_slm_workflow_tests PRIVATE
     steplens::slm_workflow

@@ -2,6 +2,9 @@
 
 #include "slm/geom/BuildEnvelope.h"
 #include "slm/ui/OpenedDocumentAabb.h"
+#include "slm/ui/OpenedDocumentShape.h"
+
+#include <TopoDS_Shape.hxx>
 
 #include <cstdint>
 #include <filesystem>
@@ -46,6 +49,12 @@ public:
     void clearOpenedDocumentAabb();
     [[nodiscard]] const std::optional<OpenedDocumentAabbResult>& openedDocumentAabb() const noexcept;
 
+    // 薄接线：缓存成形板系毫米形体拷贝（工艺自有，非活文档 TShape）。
+    void bindOpenedDocumentShape(OpenedDocumentShapeResult summary);
+    void clearOpenedDocumentShape();
+    [[nodiscard]] bool hasOpenedDocumentShapeMm() const noexcept;
+    [[nodiscard]] const TopoDS_Shape& openedDocumentShapeMm() const noexcept;
+
     void setEnvelopeReferenceVisible(bool visible);
     [[nodiscard]] bool envelopeReferenceVisible() const noexcept;
     [[nodiscard]] EnvelopeReferenceSpec envelopeReference() const noexcept;
@@ -65,6 +74,7 @@ private:
     std::function<void()> m_requestRedraw;
     std::filesystem::path m_boundOriginalPath;
     std::optional<OpenedDocumentAabbResult> m_openedAabb;
+    TopoDS_Shape m_openedShapeMm;
     bool m_envelopeVisible = false;
     std::uint32_t m_redrawRequests = 0;
 };

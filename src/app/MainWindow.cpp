@@ -12,6 +12,7 @@
 #include "pipeline/LoadPipeline.h"
 #include "pipeline/SceneHost.h"
 #include "slm/ui/OpenedDocumentAabb.h"
+#include "slm/ui/OpenedDocumentShape.h"
 #include "slm/ui/ProcessOverlayChannel.h"
 #include "slm/ui/SlmWorkbenchPanel.h"
 #include "ui/AssemblyTreePanel.h"
@@ -868,7 +869,7 @@ void MainWindow::refreshOpenedDocumentAabbBinding() {
         return;
     }
     if (m_treeDocument == nullptr || m_currentOpenPath.empty()) {
-        m_slmOverlay->clearOpenedDocumentAabb();
+        m_slmOverlay->clearOpenedDocumentShape();
         return;
     }
     const auto ext = m_currentOpenPath.extension().u8string();
@@ -880,12 +881,20 @@ void MainWindow::refreshOpenedDocumentAabbBinding() {
     if (m_hasSelection) {
         nodeId = m_selectedId;
     }
+    // 薄接线：优先形体拷贝适配器（含 AABB）；失败时回退只读 AABB。
+    auto shaped = slm::ui::extractOpenedDocumentShapeMm(*m_treeDocument, nodeId, m_currentOpenPath, format,
+                                                        slm::ui::kDefaultOpenedLiftZMm);
+    if (shaped.has_value()) {
+        m_slmOverlay->bindOpenedDocumentShape(std::move(*shaped));
+        return;
+    }
     auto summary = slm::ui::extractOpenedDocumentAabbMm(*m_treeDocument, nodeId, m_currentOpenPath, format,
                                                         slm::ui::kDefaultOpenedLiftZMm);
     if (!summary.has_value()) {
-        m_slmOverlay->clearOpenedDocumentAabb();
+        m_slmOverlay->clearOpenedDocumentShape();
         return;
     }
+    m_slmOverlay->clearOpenedDocumentShape();
     m_slmOverlay->bindOpenedDocumentAabb(std::move(*summary));
 }
 
