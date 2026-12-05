@@ -5,6 +5,8 @@
 #include "slm/deform/DeformTypes.h"
 #include "slm/deform/LayeredInherentStrainSolver.h"
 
+#include <TopoDS_Shape.hxx>
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -17,8 +19,16 @@ namespace steplens::slm::deform {
 // 未验证；通过 A 只表示可进入实打校准，不等于已校准精度；不宣传补偿效果；第一闸不用 0.5 mm。
 class DeformPrediction {
 public:
+    // 合成/对照：矩形悬臂尺寸入口。不得作为 opened 交付唯一入口。
     void configureCantileverFixture(double lengthMm, double widthMm, double heightMm,
                                     int mergeDeviceLayers = 10, int probeCount = 9);
+
+    // opened 交付：已摆放毫米工艺拷贝 → 截面感知按层静力（非 FEM、非 AABB 尺寸唯一入口）。
+    [[nodiscard]] bool configureFromPlacedShapeMm(const TopoDS_Shape& placedShapeMm,
+                                                  int mergeDeviceLayers = 10, int probeCount = 9);
+
+    [[nodiscard]] bool shapeAwareConfigured() const noexcept;
+    [[nodiscard]] const std::string& lastConfigRejectReason() const noexcept;
 
     // 软件门试验张量（收缩型、允许各向异性）。不是已校准 FS421M+TC4 参数。
     void setTrialInherentStrain(InherentStrain strain);
