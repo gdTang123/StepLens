@@ -177,10 +177,9 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
     EXPECT_EQ(session->original().checksum, *checksumBefore);
     EXPECT_EQ(readBytes(original), bytesBefore);
 
-    // C1：compensation 仍含取反释放点（中线放样）。尺寸跟已打开 AABB 一致，避免 STEP 浮点边长分叉。
+    // C1：compensation 仍含取反释放点（中线放样）。opened 交付已走截面感知，对照同源已摆放形体。
     steplens::slm::deform::DeformPrediction pred;
-    pred.configureCantileverFixture(first.localBox.sizeX(), first.localBox.sizeY(), first.localBox.sizeZ(),
-                                    10, 9);
+    ASSERT_TRUE(pred.configureFromPlacedShapeMm(extracted->placedShapeMm, 10, 9));
     pred.setTrialInherentStrain(steplens::slm::deform::InherentStrain{-2.0e-3, -2.0e-3, -1.0e-3});
     (void)pred.runBuildState();
     (void)pred.runReleaseStep();

@@ -13,6 +13,24 @@ void DeformPrediction::configureCantileverFixture(double lengthMm, double widthM
     m_release.reset();
 }
 
+bool DeformPrediction::configureFromPlacedShapeMm(const TopoDS_Shape& placedShapeMm, int mergeDeviceLayers,
+                                                  int probeCount) {
+    std::string reason;
+    const bool ok =
+        m_solver.configureFromPlacedShapeMm(placedShapeMm, mergeDeviceLayers, probeCount, &reason);
+    m_build.reset();
+    m_release.reset();
+    return ok;
+}
+
+bool DeformPrediction::shapeAwareConfigured() const noexcept {
+    return m_solver.shapeAware();
+}
+
+const std::string& DeformPrediction::lastConfigRejectReason() const noexcept {
+    return m_solver.lastRejectReason();
+}
+
 void DeformPrediction::setTrialInherentStrain(InherentStrain strain) {
     m_solver.setInherentStrain(strain);
     m_build.reset();
@@ -102,8 +120,15 @@ double DeformPrediction::maxDeviationToNominalAfterCompensationReprediction() co
 std::vector<std::uint8_t> DeformPrediction::serializeCompensationAndStrainRecord() const {
     std::ostringstream out;
     out << "steplens-slm-deform-v1\n";
-    out << "status=unverified-task-A-software-gate;not-calibrated;not-compensation-effect\n";
-    out << "method=equivalent-residual-strain+layer-static+separate-release;not-uniform-scale\n";
+    out << "status=unverified-task-A-software-gate;not-calibrated;not-compensation-effect;"
+           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close\n";
+    out << "method=equivalent-residual-strain+layer-static+separate-release;not-uniform-scale;"
+           "not-fem\n";
+    if (m_solver.shapeAware()) {
+        out << "entry=shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated\n";
+    } else {
+        out << "entry=cantilever-rect-size;synthetic-or-contrast\n";
+    }
     out << "device=" << ProcessWindowRecord::device() << "\n";
     out << "material=" << ProcessWindowRecord::material() << "\n";
     out << "layer_thickness_mm=" << ProcessWindowRecord::layerThicknessMm() << "\n";

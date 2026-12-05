@@ -189,6 +189,11 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     EXPECT_NE(trace.find("placed-shape-face-contact"), std::string::npos);
     EXPECT_NE(trace.find("loft-body-contact"), std::string::npos);
     EXPECT_NE(trace.find("second-layout-support-check"), std::string::npos);
+    EXPECT_NE(trace.find("shape-aware-layer-static"), std::string::npos);
+    EXPECT_NE(trace.find("not-aabb-size-only"), std::string::npos);
+    EXPECT_NE(trace.find("not-fem"), std::string::npos);
+    EXPECT_NE(trace.find("not-calibrated"), std::string::npos);
+    EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -432,6 +437,10 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
     // D2：合成成功路径页眉不得含 loft-body-contact。
     EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
+    // 变形：合成不得冒充 shape-aware-layer-static。
+    EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
+    EXPECT_NE(trace.find("solver-cantilever-rect-along-x"), std::string::npos);
+    EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 }
 
 TEST(SlmOpenedShapeSupportMainDataFlow, OpenedWithoutShapeRejectsAtFirstSupport) {
@@ -450,4 +459,6 @@ TEST(SlmOpenedShapeSupportMainDataFlow, OpenedWithoutShapeRejectsAtFirstSupport)
     // D2：FirstSupport 即失败时页眉不得含 loft-body-contact。
     EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
+    // opened 失败路径不得出现 shape-aware-layer-static。
+    EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
 }

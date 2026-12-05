@@ -540,11 +540,39 @@ bool MainDataFlow::runMainPath() {
     }
 
     // 3) 建造态：等效残应变 + 按层静力
-    m_deform.configureCantileverFixture(m_partSx, m_partSy, m_partSz, 10, 9);
     m_deform.setTrialInherentStrain(deform::InherentStrain{-2.0e-3, -2.0e-3, -1.0e-3});
+    if (m_openedSource) {
+        // opened 交付：已摆放工艺拷贝 → 截面感知按层静力；不得静默退 AABB 尺寸悬臂。
+        if (m_placedShapeMm.IsNull()) {
+            record(FlowStage::DeformBuild, false,
+                   "shape-deform-reject;not-aabb-size-fallback;opened-without-placed-shape;"
+                   "not-calibrated;not-fem");
+            return false;
+        }
+        if (!m_deform.configureFromPlacedShapeMm(m_placedShapeMm, 10, 9)) {
+            std::ostringstream note;
+            note << m_deform.lastConfigRejectReason() << ";not-calibrated;not-fem";
+            if (note.str().find("not-aabb-size-fallback") == std::string::npos) {
+                note << ";not-aabb-size-fallback";
+            }
+            record(FlowStage::DeformBuild, false, note.str());
+            return false;
+        }
+    } else {
+        m_deform.configureCantileverFixture(m_partSx, m_partSy, m_partSz, 10, 9);
+    }
     const auto build = m_deform.runBuildState();
     const bool buildOk = build.phase == deform::SolvePhase::Build;
-    record(FlowStage::DeformBuild, buildOk, "build-state;not-release");
+    {
+        std::ostringstream note;
+        note << "build-state;not-release;not-calibrated";
+        if (m_deform.shapeAwareConfigured()) {
+            note << ";shape-aware-layer-static;not-aabb-size-only;not-fem";
+        } else {
+            note << ";synthetic-cantilever-rect-size";
+        }
+        record(FlowStage::DeformBuild, buildOk, note.str());
+    }
     if (!buildOk) {
         return false;
     }
@@ -607,8 +635,13 @@ std::string MainDataFlow::serializeTrace() const {
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
            "slice-opens-part-not-compensation;support-opened-face-contact;"
-           "solver-cantilever-rect-along-x;compensation-centerline-loft";
-    // D2：仅当 opened 第二遍确实走了放样体面接触时写入 loft 字样。
+           "compensation-centerline-loft";
+    if (m_deform.shapeAwareConfigured()) {
+        out << ";shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated";
+    } else {
+        out << ";solver-cantilever-rect-along-x";
+    }
+    // 仅当 opened 第二遍确实走了放样体面接触时写入 loft 字样。
     if (m_support2.loftBodyContact() && m_support2.hasPlacedFixtureShapeMm()) {
         out << ";loft-body-contact;not-real-compensation-mesh-support;"
                "contact-loft-outline-not-loft-world-aabb";
