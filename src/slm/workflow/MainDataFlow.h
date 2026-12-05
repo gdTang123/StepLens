@@ -105,7 +105,7 @@ private:
     void record(FlowStage stage, bool ok, std::string note);
     [[nodiscard]] layout::PlacedPart makeFirstPassPart() const;
     [[nodiscard]] layout::PlacedPart makeSecondPassPart() const;
-    // 取反点放样网格（变形局部系）。第二遍排版/任务包共用，避免仅改 id 的第一遍副本。
+    // 合成/对照：取反点放样网格。opened 成功交付不得走此路径。
     [[nodiscard]] std::vector<export_::StlTriangle> makeCompensationLoftTriangles() const;
     [[nodiscard]] bool runSecondPassChecks();
     [[nodiscard]] bool runSliceAndPack();
@@ -124,6 +124,8 @@ private:
     bool m_uniformScaleInDelivery = false;
     bool m_mayExport = false;
     bool m_secondPassOk = false;
+    bool m_compensationSolidContact = false;
+    TopoDS_Shape m_compensationSolidMm; // opened 交付：局部系取反 Solid
 
     bool m_forceSecondEnvelopeFail = false;
     bool m_forceSecondInterference = false;

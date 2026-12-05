@@ -48,8 +48,12 @@ public:
 
     [[nodiscard]] UniformScaleBaseline uniformTriaxialScaleBaseline(double scale) const;
 
-    // 对释放后位移场取反生成补偿体（未验证补偿效果）。
+    // 对释放后位移场取反生成补偿体点集（合成/对照；opened 交付须走 Solid API）。
     [[nodiscard]] CompensationBody makeCompensationFromRelease() const;
+
+    // opened 交付：分层真实水平截面取反构 Solid。失败返回空形；原因含 not-loft-prism-fallback。
+    // 未验证补偿效果；非 FEM；非全曲面 Offset；非 loft 棱柱回退。
+    [[nodiscard]] TopoDS_Shape makeCompensationSolidFromRelease(std::string* rejectReason) const;
 
     // 对补偿体用同一参数再预测，返回表面到名义的最大偏差（数值可逆，不是打印精度）。
     [[nodiscard]] double maxDeviationToNominalAfterCompensationReprediction() const;

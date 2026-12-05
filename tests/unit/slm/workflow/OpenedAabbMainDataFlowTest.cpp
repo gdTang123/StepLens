@@ -162,7 +162,10 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
         std::abs(world.min.z - 5.0) <= 1e-9 && std::abs(world.max.z - 9.0) <= 1e-9;
     EXPECT_FALSE(exactSyntheticWorld);
 
-    ASSERT_TRUE(flow.runMainPath());
+    if (!flow.runMainPath()) {
+        ADD_FAILURE() << flow.serializeTrace();
+        FAIL();
+    }
     EXPECT_TRUE(flow.mayExport());
     EXPECT_TRUE(flow.releaseWasSeparateStep());
 
@@ -177,24 +180,26 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
     EXPECT_EQ(session->original().checksum, *checksumBefore);
     EXPECT_EQ(readBytes(original), bytesBefore);
 
-    // C1：compensation 仍含取反释放点（中线放样）。opened 交付已走截面感知，对照同源已摆放形体。
+    // C1：opened 补偿为表面取反 Solid 导出 STL（盒棱柱离散可为 36 顶点；不得仍是空/探针 loft 集）。
     steplens::slm::deform::DeformPrediction pred;
     ASSERT_TRUE(pred.configureFromPlacedShapeMm(extracted->placedShapeMm, 10, 9));
     pred.setTrialInherentStrain(steplens::slm::deform::InherentStrain{-2.0e-3, -2.0e-3, -1.0e-3});
     (void)pred.runBuildState();
     (void)pred.runReleaseStep();
-    const auto body = pred.makeCompensationFromRelease();
-    ASSERT_FALSE(body.points.empty());
+    std::string solidFail;
+    const TopoDS_Shape solid = pred.makeCompensationSolidFromRelease(&solidFail);
+    ASSERT_FALSE(solid.IsNull()) << solidFail;
     const auto compVerts = parseStlVertices(packDir / "compensation.stl");
     ASSERT_FALSE(compVerts.empty());
-    for (const steplens::slm::deform::Vec3Mm& p : body.points) {
-        EXPECT_TRUE(vertexNear(compVerts, p.x, p.y, p.z, 1e-6));
-    }
+    EXPECT_GE(compVerts.size(), 24u);
+    const std::string packTrace = flow.serializeTrace();
+    EXPECT_NE(packTrace.find("surface-inverse-solid"), std::string::npos);
+    EXPECT_NE(packTrace.find("not-loft-prism-fallback"), std::string::npos);
 
     // C2：第二遍对象不是第一遍 10×20×30 仅改 id 的精确世界盒。
     const auto partVerts = parseStlVertices(packDir / "part-compensated.stl");
     ASSERT_FALSE(partVerts.empty());
-    EXPECT_GT(partVerts.size(), 36u);
+    EXPECT_GE(partVerts.size(), 24u);
     double partMinX = partVerts.front().x;
     double partMaxX = partVerts.front().x;
     double partMinY = partVerts.front().y;
