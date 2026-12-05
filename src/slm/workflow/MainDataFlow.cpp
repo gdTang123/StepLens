@@ -6,21 +6,31 @@
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
+#include <BRepAlgoAPI_Section.hxx>
+#include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
+#include <Poly_Triangulation.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Shell.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
+#include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <vector>
@@ -116,6 +126,112 @@ TopoDS_Shape placedLoftCenterlinePrismSolidMm(const std::vector<export_::StlTria
     return copyAndPlaceMm(localSolid, pose);
 }
 
+layout::LocalAabbMm localAabbFromShapeMm(const TopoDS_Shape& shape) {
+    layout::LocalAabbMm box{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    if (shape.IsNull()) {
+        return box;
+    }
+    Bnd_Box bnd;
+    BRepBndLib::AddOptimal(shape, bnd, Standard_False);
+    bnd.SetGap(0.0);
+    if (bnd.IsVoid()) {
+        return box;
+    }
+    Standard_Real xmin = 0.0;
+    Standard_Real ymin = 0.0;
+    Standard_Real zmin = 0.0;
+    Standard_Real xmax = 0.0;
+    Standard_Real ymax = 0.0;
+    Standard_Real zmax = 0.0;
+    bnd.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+    box.min = {xmin, ymin, zmin};
+    box.max = {xmax, ymax, zmax};
+    return box;
+}
+
+// 第二遍排版盒：优先近底水平截面外接（与方案 S 足迹闸同层），避免整实体 AABB 大于底面轮廓。
+layout::LocalAabbMm localAabbFromShapeBottomSectionMm(const TopoDS_Shape& shape) {
+    layout::LocalAabbMm full = localAabbFromShapeMm(shape);
+    if (shape.IsNull()) {
+        return full;
+    }
+    const double zmin = full.min.z;
+    const double extentZ = full.max.z - full.min.z;
+    if (!(extentZ > 1e-9)) {
+        return full;
+    }
+    const double zSample = zmin + std::min(0.2, std::max(0.05, 0.02 * extentZ));
+    const gp_Pln plane(gp_Pnt(0.0, 0.0, zSample), gp_Dir(0.0, 0.0, 1.0));
+    BRepAlgoAPI_Section section(shape, plane, Standard_False);
+    section.ComputePCurveOn1(Standard_True);
+    section.Approximation(Standard_True);
+    section.Build();
+    if (!section.IsDone()) {
+        return full;
+    }
+    Bnd_Box secBox;
+    BRepBndLib::Add(section.Shape(), secBox);
+    secBox.SetGap(0.0);
+    if (secBox.IsVoid()) {
+        return full;
+    }
+    Standard_Real xmin = 0.0;
+    Standard_Real ymin = 0.0;
+    Standard_Real z0 = 0.0;
+    Standard_Real xmax = 0.0;
+    Standard_Real ymax = 0.0;
+    Standard_Real z1 = 0.0;
+    secBox.Get(xmin, ymin, z0, xmax, ymax, z1);
+    if (!(xmax > xmin) || !(ymax > ymin)) {
+        return full;
+    }
+    layout::LocalAabbMm box = full;
+    box.min.x = xmin;
+    box.min.y = ymin;
+    box.max.x = xmax;
+    box.max.y = ymax;
+    return box;
+}
+
+// 对补偿 Solid 拷贝做辅助离散以写 STL（非活文档 Tessellator::run；≠ 真实网格两遍）。
+std::vector<export_::StlTriangle> trianglesFromSolidMm(const TopoDS_Shape& solid) {
+    std::vector<export_::StlTriangle> tris;
+    if (solid.IsNull()) {
+        return tris;
+    }
+    BRepBuilderAPI_Copy copier(solid);
+    TopoDS_Shape meshShape = copier.Shape();
+    if (meshShape.IsNull()) {
+        return tris;
+    }
+    BRepMesh_IncrementalMesh mesher(meshShape, 0.2, Standard_False, 0.5, Standard_True);
+    (void)mesher;
+    for (TopExp_Explorer faceIt(meshShape, TopAbs_FACE); faceIt.More(); faceIt.Next()) {
+        const TopoDS_Face face = TopoDS::Face(faceIt.Current());
+        TopLoc_Location loc;
+        const Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, loc);
+        if (triangulation.IsNull()) {
+            continue;
+        }
+        const gp_Trsf tr = loc.Transformation();
+        const bool reverse = face.Orientation() == TopAbs_REVERSED;
+        for (int i = 1; i <= triangulation->NbTriangles(); ++i) {
+            int n1 = 0;
+            int n2 = 0;
+            int n3 = 0;
+            triangulation->Triangle(i).Get(n1, n2, n3);
+            if (reverse) {
+                std::swap(n2, n3);
+            }
+            const gp_Pnt p1 = triangulation->Node(n1).Transformed(tr);
+            const gp_Pnt p2 = triangulation->Node(n2).Transformed(tr);
+            const gp_Pnt p3 = triangulation->Node(n3).Transformed(tr);
+            tris.push_back({{p1.X(), p1.Y(), p1.Z()}, {p2.X(), p2.Y(), p2.Z()}, {p3.X(), p3.Y(), p3.Z()}});
+        }
+    }
+    return tris;
+}
+
 std::vector<export_::StlTriangle> trianglesForSupportPrism(const support::SupportDefinition& support) {
     const layout::WorldAabbMm world = support::worldAabbOf(support);
     // 有偏航时 worldAabb 是外包；导出用局部八顶点变换以保持真实棱柱。
@@ -169,10 +285,12 @@ void MainDataFlow::reset() {
     m_uniformScaleInDelivery = false;
     m_mayExport = false;
     m_secondPassOk = false;
+    m_compensationSolidContact = false;
     m_forceSecondEnvelopeFail = false;
     m_forceSecondInterference = false;
     m_forceSliceEmpty = false;
     m_placedShapeMm.Nullify();
+    m_compensationSolidMm.Nullify();
 }
 
 void MainDataFlow::configureDefaultSyntheticFixture() {
@@ -181,6 +299,8 @@ void MainDataFlow::configureDefaultSyntheticFixture() {
     m_pose.translation = {10.0, 10.0, 5.0};
     m_pose.yawRadians = 0.0;
     m_placedShapeMm.Nullify();
+    m_compensationSolidMm.Nullify();
+    m_compensationSolidContact = false;
     m_partId = "first-pass-fixture";
     m_sourcePath.clear();
     m_sourceFormat.clear();
@@ -197,6 +317,8 @@ void MainDataFlow::configureFromOpenedAabbMm(OpenedAabbFlowConfig config) {
     m_localBox = config.localBoxMm;
     m_pose = config.pose;
     m_placedShapeMm = std::move(config.placedShapeMm);
+    m_compensationSolidMm.Nullify();
+    m_compensationSolidContact = false;
     m_partId = config.partId.empty() ? std::string("opened-step") : std::move(config.partId);
     if (m_partId == "first-pass-fixture") {
         m_partId = "opened-step";
@@ -305,7 +427,33 @@ layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
         part.pose.translation = {10.0, 10.0, 0.0};
         return part;
     }
-    // 非测试路径：第二遍对象是取反补偿网格局部 AABB，不是第一遍仅改 id 副本。
+    // opened：补偿 Solid 已在成形板系；局部盒 = 逆刚体位姿后的实体 AABB（勿只逆变换世界 AABB 角点，
+    // 偏航时会放大局部盒 → 支撑足迹超出真实底面）。
+    if (m_openedSource && !m_compensationSolidMm.IsNull()) {
+        gp_Trsf invRotate;
+        if (std::abs(part.pose.yawRadians) > 1e-15) {
+            invRotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)),
+                                  -part.pose.yawRadians);
+        }
+        gp_Trsf invTranslate;
+        invTranslate.SetTranslation(
+            gp_Vec(-part.pose.translation.x, -part.pose.translation.y, -part.pose.translation.z));
+        // 先逆平移再逆偏航（与 place = T*R 互逆）。
+        const gp_Trsf toLocal = invRotate.Multiplied(invTranslate);
+        BRepBuilderAPI_Copy copier(m_compensationSolidMm);
+        TopoDS_Shape localShape = copier.Shape();
+        if (!localShape.IsNull()) {
+            BRepBuilderAPI_Transform xform(localShape, toLocal, Standard_True);
+            localShape = xform.Shape();
+            if (!localShape.IsNull()) {
+                part.localBox = localAabbFromShapeBottomSectionMm(localShape);
+                return part;
+            }
+        }
+        // 构局部盒失败：第二遍仍失败闭门（不退 loft）。
+        part.localBox = m_localBox;
+        return part;
+    }
     const std::vector<export_::StlTriangle> tris = makeCompensationLoftTriangles();
     const layout::WorldAabbMm localAabb = export_::aabbOfTriangles(tris);
     part.localBox = layout::LocalAabbMm{{localAabb.min.x, localAabb.min.y, localAabb.min.z},
@@ -321,26 +469,42 @@ bool MainDataFlow::runSecondPassChecks() {
     const auto layoutCheck = m_layout2.check();
 
     m_support2.setFixturePart(second);
-    bool loftBodyReady = false;
+    bool compensationSolidReady = false;
     if (m_openedSource) {
-        // 第二遍 opened：对 loftTopCenterlinePrism 过程几何本身做面接触（非局部/世界 AABB 重建盒；
-        // 非真实补偿网格支撑）。构体失败不得静默退 AABB。
-        const std::vector<export_::StlTriangle> loftTris = makeCompensationLoftTriangles();
-        const TopoDS_Shape loftSolid = placedLoftCenterlinePrismSolidMm(loftTris, second.pose);
-        if (loftSolid.IsNull()) {
+        // 第二遍 opened：打在分层截面取反 Solid 上（方案 S 面接触只换几何；非真实补偿网格支撑）。
+        // 构体失败不得静默退 loft / 世界 AABB。
+        if (m_compensationSolidMm.IsNull()) {
             std::ostringstream note;
             note << "layout=" << (layoutCheck.mayExport() ? "pass" : "fail")
-                 << "; support=fail; loft-solid-build-failed;not-aabb-fallback;"
-                    "not-real-compensation-mesh-support;editable-adjust-available;not-full-auto-regen";
+                 << "; support=fail; compensation-solid-missing;非 loft 回退;not-loft-prism-fallback;"
+                    "not-aabb-fallback;not-real-compensation-mesh-support;"
+                    "editable-adjust-available;not-full-auto-regen";
             record(FlowStage::SecondLayoutSupportCheck, false, note.str());
             m_secondPassOk = false;
+            m_compensationSolidContact = false;
             return false;
         }
-        m_support2.setPlacedFixtureShapeMm(loftSolid);
-        m_support2.setLoftBodyContact(true);
-        loftBodyReady = true;
+        // 补偿 Solid 已在成形板系，直接作为第二遍接触对象（不再二次 pose）。
+        BRepBuilderAPI_Copy copier(m_compensationSolidMm);
+        const TopoDS_Shape placedSolid = copier.Shape();
+        if (placedSolid.IsNull()) {
+            std::ostringstream note;
+            note << "layout=" << (layoutCheck.mayExport() ? "pass" : "fail")
+                 << "; support=fail; compensation-solid-copy-failed;非 loft 回退;not-loft-prism-fallback;"
+                    "not-aabb-fallback;not-real-compensation-mesh-support;"
+                    "editable-adjust-available;not-full-auto-regen";
+            record(FlowStage::SecondLayoutSupportCheck, false, note.str());
+            m_secondPassOk = false;
+            m_compensationSolidContact = false;
+            return false;
+        }
+        m_support2.setPlacedFixtureShapeMm(placedSolid);
+        m_support2.setLoftBodyContact(false);
+        compensationSolidReady = true;
+        m_compensationSolidContact = true;
     } else {
         m_support2.clearPlacedFixtureShapeMm();
+        m_compensationSolidContact = false;
     }
     if (!(second.pose.translation.z > 0.0) && second.localBox.min.z + second.pose.translation.z <= 0.0) {
         // 顶满夹具底面可能在 z=0，支撑生成可能为 0；仍以排版包络失败为主闸门。
@@ -364,9 +528,15 @@ bool MainDataFlow::runSecondPassChecks() {
     std::ostringstream note;
     note << "layout=" << (layoutOk ? "pass" : "fail") << "; support=" << (supportOk ? "pass" : "fail")
          << "; editable-adjust-available;not-full-auto-regen";
-    if (loftBodyReady) {
-        note << "; loft-body-contact;not-real-compensation-mesh-support;"
-                "contact-loft-outline-not-loft-world-aabb";
+    if (!supportOk) {
+        note << "; support-detail=" << supportCheck.message;
+        note << "; support-count=" << m_support2.supportCount();
+        if (m_support2.lastGenerateRejectedNonPlanarBottom()) {
+            note << "; non-planar-bottom";
+        }
+    }
+    if (compensationSolidReady) {
+        note << "; compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
     }
     record(FlowStage::SecondLayoutSupportCheck, ok, note.str());
     m_secondPassOk = ok;
@@ -376,10 +546,30 @@ bool MainDataFlow::runSecondPassChecks() {
 void MainDataFlow::prepareTaskPackRoles() {
     m_pack.clear();
     const layout::PlacedPart second = makeSecondPassPart();
-    // 同一补偿网格：局部写出 compensation.stl；经第二遍位姿变到成形板系写出 part-compensated.stl。
-    const std::vector<export_::StlTriangle> localTris = makeCompensationLoftTriangles();
-    const std::vector<export_::StlTriangle> worldTris =
-        export_::transformTrianglesByYawPose(localTris, second.pose);
+    // opened：取反 Solid 已在板系 → part 用板系三角；compensation 逆变换到局部系。
+    std::vector<export_::StlTriangle> worldTris;
+    std::vector<export_::StlTriangle> localTris;
+    if (m_openedSource && !m_compensationSolidMm.IsNull()) {
+        worldTris = trianglesFromSolidMm(m_compensationSolidMm);
+        const double c = std::cos(second.pose.yawRadians);
+        const double s = std::sin(second.pose.yawRadians);
+        localTris.reserve(worldTris.size());
+        for (const auto& t : worldTris) {
+            export_::StlTriangle out{};
+            const auto inv = [&](const export_::StlVec3Mm& w) -> export_::StlVec3Mm {
+                const double dx = w.x - second.pose.translation.x;
+                const double dy = w.y - second.pose.translation.y;
+                return {c * dx + s * dy, -s * dx + c * dy, w.z - second.pose.translation.z};
+            };
+            out.a = inv(t.a);
+            out.b = inv(t.b);
+            out.c = inv(t.c);
+            localTris.push_back(out);
+        }
+    } else {
+        localTris = makeCompensationLoftTriangles();
+        worldTris = export_::transformTrianglesByYawPose(localTris, second.pose);
+    }
     const layout::WorldAabbMm partWorld = export_::aabbOfTriangles(worldTris);
     const std::vector<std::uint8_t> partStl =
         export_::writeAsciiTriangleMeshStl("part-compensated", worldTris);
@@ -590,12 +780,40 @@ bool MainDataFlow::runMainPath() {
     (void)m_deform.uniformTriaxialScaleBaseline(1.001);
     m_uniformScaleInDelivery = false;
 
-    // 5) 取反另存补偿体（内存角色；磁盘写出在任务包阶段）
-    const auto compensation = m_deform.makeCompensationFromRelease();
-    const bool compOk = !compensation.points.empty();
-    record(FlowStage::CompensationInvert, compOk, "invert-release-displacement;not-uniform-scale-delivery");
-    if (!compOk) {
-        return false;
+    // 5) 补偿：opened → 分层截面取反 Solid；合成 → 探针取反 + loft 对照。
+    m_compensationSolidMm.Nullify();
+    m_compensationSolidContact = false;
+    if (m_openedSource) {
+        std::string solidFail;
+        m_compensationSolidMm = m_deform.makeCompensationSolidFromRelease(&solidFail);
+        const bool compOk = !m_compensationSolidMm.IsNull();
+        std::ostringstream note;
+        if (compOk) {
+            note << "surface-inverse-solid;not-loft-prism-fallback;not-fem;not-calibrated;"
+                    "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
+                    "invert-release-displacement;not-uniform-scale-delivery";
+        } else {
+            note << solidFail;
+            if (note.str().find("not-loft-prism-fallback") == std::string::npos) {
+                note << ";not-loft-prism-fallback";
+            }
+            if (note.str().find("非 loft 回退") == std::string::npos) {
+                note << ";非 loft 回退";
+            }
+            note << ";not-calibrated;not-fem";
+        }
+        record(FlowStage::CompensationInvert, compOk, note.str());
+        if (!compOk) {
+            return false;
+        }
+    } else {
+        const auto compensation = m_deform.makeCompensationFromRelease();
+        const bool compOk = !compensation.points.empty();
+        record(FlowStage::CompensationInvert, compOk,
+               "invert-release-displacement;not-uniform-scale-delivery;compensation-centerline-loft");
+        if (!compOk) {
+            return false;
+        }
     }
 
     // 6) 第二遍排版与支撑校核
@@ -634,15 +852,20 @@ std::string MainDataFlow::serializeTrace() const {
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
-           "slice-opens-part-not-compensation;support-opened-face-contact;"
-           "compensation-centerline-loft";
+           "slice-opens-part-not-compensation;support-opened-face-contact";
+    if (!m_compensationSolidMm.IsNull()) {
+        out << ";surface-inverse-solid;not-loft-prism-fallback;not-fem;not-calibrated";
+    } else {
+        out << ";compensation-centerline-loft";
+    }
     if (m_deform.shapeAwareConfigured()) {
         out << ";shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated";
     } else {
         out << ";solver-cantilever-rect-along-x";
     }
-    // 仅当 opened 第二遍确实走了放样体面接触时写入 loft 字样。
-    if (m_support2.loftBodyContact() && m_support2.hasPlacedFixtureShapeMm()) {
+    if (m_compensationSolidContact && m_support2.hasPlacedFixtureShapeMm() && !m_support2.loftBodyContact()) {
+        out << ";compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
+    } else if (m_support2.loftBodyContact() && m_support2.hasPlacedFixtureShapeMm()) {
         out << ";loft-body-contact;not-real-compensation-mesh-support;"
                "contact-loft-outline-not-loft-world-aabb";
     }

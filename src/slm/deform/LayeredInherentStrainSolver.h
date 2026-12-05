@@ -41,8 +41,18 @@ public:
     // 均匀三轴缩放对照（不是交付方法）。
     [[nodiscard]] UniformScaleBaseline uniformTriaxialScaleBaseline(double scale) const;
 
+    // 只求值已配置释放场（与 sampleField 同构、局部悬臂系）；不重跑按层静力。
+    [[nodiscard]] Vec3Mm evaluateReleaseDisplacementLocal(double xLocalMm, double yLocalMm,
+                                                          double zLocalMm) const;
+
+    // 分层真实水平截面取反 → 可持有 Solid（局部悬臂系）。失败时空形 + rejectReason。
+    [[nodiscard]] TopoDS_Shape buildLayeredSectionInverseSolidMm(std::string* rejectReason) const;
+
     [[nodiscard]] double lengthMm() const noexcept;
     [[nodiscard]] double heightMm() const noexcept;
+    [[nodiscard]] double originXMm() const noexcept;
+    [[nodiscard]] double originYMm() const noexcept;
+    [[nodiscard]] double originZMm() const noexcept;
 
 private:
     struct LayerSectionProps {

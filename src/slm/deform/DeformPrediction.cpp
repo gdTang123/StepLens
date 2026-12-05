@@ -87,6 +87,41 @@ CompensationBody DeformPrediction::makeCompensationFromRelease() const {
     return body;
 }
 
+TopoDS_Shape DeformPrediction::makeCompensationSolidFromRelease(std::string* rejectReason) const {
+    auto fail = [&](const char* reason) -> TopoDS_Shape {
+        if (rejectReason != nullptr) {
+            *rejectReason = reason;
+        }
+        return {};
+    };
+    if (!m_release.has_value() || m_release->probes.empty()) {
+        return fail("empty-release-field;非 loft 回退;not-loft-prism-fallback");
+    }
+    if (!m_solver.shapeAware()) {
+        return fail("shape-deform-reject;非 loft 回退;not-loft-prism-fallback;not-shape-aware");
+    }
+    std::string reason;
+    const TopoDS_Shape solid = m_solver.buildLayeredSectionInverseSolidMm(&reason);
+    if (solid.IsNull()) {
+        if (rejectReason != nullptr) {
+            *rejectReason = reason.empty()
+                                ? "compensation-solid-build-failed;非 loft 回退;not-loft-prism-fallback"
+                                : reason;
+            if (rejectReason->find("not-loft-prism-fallback") == std::string::npos) {
+                *rejectReason += ";not-loft-prism-fallback";
+            }
+            if (rejectReason->find("非 loft 回退") == std::string::npos) {
+                *rejectReason += ";非 loft 回退";
+            }
+        }
+        return {};
+    }
+    if (rejectReason != nullptr) {
+        rejectReason->clear();
+    }
+    return solid;
+}
+
 double DeformPrediction::maxDeviationUncompensated() const {
     if (!m_release.has_value()) {
         return 0.0;

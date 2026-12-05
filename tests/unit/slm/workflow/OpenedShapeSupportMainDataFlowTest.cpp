@@ -180,20 +180,27 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     EXPECT_EQ(readBytes(original), bytesBefore);
 
     const auto& support2 = flow.secondPassSupportPlan();
-    EXPECT_TRUE(support2.loftBodyContact());
+    EXPECT_FALSE(support2.loftBodyContact());
     EXPECT_TRUE(support2.hasPlacedFixtureShapeMm());
     ASSERT_GE(support2.exportableSupports().size(), 1u);
     EXPECT_TRUE(support2.check().mayExport());
 
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("placed-shape-face-contact"), std::string::npos);
-    EXPECT_NE(trace.find("loft-body-contact"), std::string::npos);
+    EXPECT_NE(trace.find("surface-inverse-solid"), std::string::npos);
+    EXPECT_NE(trace.find("not-loft-prism-fallback"), std::string::npos);
+    EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos);
+    EXPECT_NE(trace.find("not-loft-body-contact"), std::string::npos);
+    EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos);
+    // 旧 loft 交付标记（避免与 not-loft-body-contact 子串误匹配）。
+    EXPECT_EQ(trace.find("contact-loft-outline-not-loft-world-aabb"), std::string::npos);
     EXPECT_NE(trace.find("second-layout-support-check"), std::string::npos);
     EXPECT_NE(trace.find("shape-aware-layer-static"), std::string::npos);
     EXPECT_NE(trace.find("not-aabb-size-only"), std::string::npos);
     EXPECT_NE(trace.find("not-fem"), std::string::npos);
     EXPECT_NE(trace.find("not-calibrated"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
+    EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -237,7 +244,10 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawPiOver4InsideRotatedRectNotOldAabbPri
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
-    ASSERT_TRUE(flow.runMainPath());
+    if (!flow.runMainPath()) {
+        ADD_FAILURE() << flow.serializeTrace();
+        FAIL();
+    }
 
     steplens::slm::support::SupportPlan probe;
     probe.setFixturePart(part);
@@ -316,14 +326,14 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
         EXPECT_LE(std::hypot(w.x - cx, w.y - cy), kRadius + 1e-3);
     }
 
-    // D3：任务包须跟第二遍；排除「补偿/放样体世界 AABB 整柱」（旧 setRoleBox），并核顶面在放样轮廓内。
+    // D3：任务包须跟第二遍；排除「补偿世界 AABB 整柱」（旧 setRoleBox），并核顶面在补偿实体轮廓内。
     const auto& support2 = flow.secondPassSupportPlan();
-    ASSERT_TRUE(support2.loftBodyContact());
+    ASSERT_FALSE(support2.loftBodyContact());
     ASSERT_GE(support2.exportableSupports().size(), 1u);
     const auto loftPart = support2.fixturePart();
     ASSERT_TRUE(loftPart.has_value());
     const auto loftWorld = steplens::slm::layout::worldAabbFromLocalYaw(loftPart->localBox, loftPart->pose);
-    // 旧 setRoleBox(补偿世界 AABB 柱)：z 从 0 接到放样世界 zmin，XY=放样世界 AABB。
+    // 旧 setRoleBox(补偿世界 AABB 柱)：z 从 0 接到世界 zmin，XY=世界 AABB。
     steplens::slm::layout::WorldAabbMm oldRoleBoxColumn = loftWorld;
     oldRoleBoxColumn.min.z = 0.0;
     oldRoleBoxColumn.max.z = loftWorld.min.z;
@@ -437,9 +447,11 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
     // D2：合成成功路径页眉不得含 loft-body-contact。
     EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
-    // 变形：合成不得冒充 shape-aware-layer-static。
+    // 变形：合成不得冒充 shape-aware-layer-static / surface-inverse-solid。
     EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
+    EXPECT_EQ(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_NE(trace.find("solver-cantilever-rect-along-x"), std::string::npos);
+    EXPECT_NE(trace.find("compensation-centerline-loft"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 }
 
