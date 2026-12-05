@@ -92,6 +92,25 @@ TEST(SlmSupportPlan, InterferenceFailsOnDeepOverlapAndPassesOnLegalContact) {
         deep.setGeometry(deepId, steplens::slm::layout::makeBoxFromOrigin(16.0, 12.0, 35.0), deepPose));
     result = deep.check();
     EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed);
+    EXPECT_NE(result.message.find("second-pass-obvious-interference"), std::string::npos);
+    EXPECT_FALSE(result.mayExport());
+}
+
+TEST(SlmSupportPlan, UnsuppressedSupportPairAabbCrossFails) {
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(elevatedBox("fixture", 80.0, 80.0, 25.0, 50.0, 60.0, 20.0));
+    ASSERT_EQ(plan.generateEditableSupports(), 1u);
+    ASSERT_EQ(plan.generateEditableSupports(), 1u);
+    ASSERT_EQ(plan.supportCount(), 2u);
+    const std::string id0 = plan.supports()[0].id;
+    const std::string id1 = plan.supports()[1].id;
+    steplens::slm::layout::RigidPoseMm pose0{{55.0, 65.0, 0.0}, 0.0};
+    steplens::slm::layout::RigidPoseMm pose1{{58.0, 68.0, 0.0}, 0.0};
+    ASSERT_TRUE(plan.setGeometry(id0, steplens::slm::layout::makeBoxFromOrigin(10.0, 10.0, 20.0), pose0));
+    ASSERT_TRUE(plan.setGeometry(id1, steplens::slm::layout::makeBoxFromOrigin(10.0, 10.0, 20.0), pose1));
+    const auto result = plan.check();
+    EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed);
+    EXPECT_NE(result.message.find("second-pass-obvious-interference"), std::string::npos);
     EXPECT_FALSE(result.mayExport());
 }
 

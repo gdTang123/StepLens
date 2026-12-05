@@ -3,6 +3,7 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPackTypes.h"
+#include "slm/geom/BuildEnvelope.h"
 #include "slm/layout/LayoutTypes.h"
 #include "slm/support/SupportTypes.h"
 
@@ -288,7 +289,11 @@ void MainDataFlow::reset() {
     m_compensationSolidContact = false;
     m_forceSecondEnvelopeFail = false;
     m_forceSecondInterference = false;
+    m_forceSecondLocalBoxFail = false;
     m_forceSliceEmpty = false;
+    m_secondPassLocalBoxFailed = false;
+    m_secondPassProgrammaticEdit = false;
+    m_secondPassLocalBoxFailNote.clear();
     m_placedShapeMm.Nullify();
     m_compensationSolidMm.Nullify();
 }
@@ -341,6 +346,10 @@ void MainDataFlow::setSecondPassInterferenceForTest(bool enabled) {
     m_forceSecondInterference = enabled;
 }
 
+void MainDataFlow::setSecondPassLocalBoxFailForTest(bool enabled) {
+    m_forceSecondLocalBoxFail = enabled;
+}
+
 void MainDataFlow::setSliceEmptyLayerForTest(bool enabled) {
     m_forceSliceEmpty = enabled;
 }
@@ -370,12 +379,17 @@ bool MainDataFlow::mayExport() const noexcept {
 }
 
 bool MainDataFlow::hasStage(FlowStage stage, bool requireOk) const noexcept {
+    bool seen = false;
     for (const FlowStepRecord& r : m_records) {
-        if (r.stage == stage) {
-            return requireOk ? r.ok : true;
+        if (r.stage != stage) {
+            continue;
+        }
+        seen = true;
+        if (!requireOk || r.ok) {
+            return true;
         }
     }
-    return false;
+    return requireOk ? false : seen;
 }
 
 bool MainDataFlow::openedAabbSourceConfigured() const noexcept {
@@ -416,20 +430,28 @@ std::vector<export_::StlTriangle> MainDataFlow::makeCompensationLoftTriangles() 
     return export_::loftTopCenterlinePrism(centerline, m_partSy);
 }
 
-layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
+layout::PlacedPart MainDataFlow::makeSecondPassPart() {
     layout::PlacedPart part;
     part.id = "second-pass-compensated";
-    // 位姿沿用第一遍刚体位姿（C2）。合成默认多为 (10,10,5)；已打开源为显式传入位姿。
     part.pose = makeFirstPassPart().pose;
+    m_secondPassLocalBoxFailed = false;
+    m_secondPassLocalBoxFailNote.clear();
     if (m_forceSecondEnvelopeFail) {
         // 顶满成形缸 Z=420，第二遍包络应失败。保留既有闸门测例注入行为。
         part.localBox = layout::makeBoxFromOrigin(10.0, 10.0, 420.0);
         part.pose.translation = {10.0, 10.0, 0.0};
+        m_secondPassSupportSizingBox = part.localBox;
         return part;
     }
-    // opened：补偿 Solid 已在成形板系；局部盒 = 逆刚体位姿后的实体 AABB（勿只逆变换世界 AABB 角点，
-    // 偏航时会放大局部盒 → 支撑足迹超出真实底面）。
+    // opened：包络/干涉 = 完整局部 AABB；方案 S 支撑截面 = 近底缩盒。
     if (m_openedSource && !m_compensationSolidMm.IsNull()) {
+        if (m_forceSecondLocalBoxFail) {
+            m_secondPassLocalBoxFailed = true;
+            m_secondPassLocalBoxFailNote = "second-pass-local-box-failed;not-first-pass-localbox-fallback";
+            part.localBox = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+            m_secondPassSupportSizingBox = part.localBox;
+            return part;
+        }
         gp_Trsf invRotate;
         if (std::abs(part.pose.yawRadians) > 1e-15) {
             invRotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)),
@@ -438,7 +460,6 @@ layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
         gp_Trsf invTranslate;
         invTranslate.SetTranslation(
             gp_Vec(-part.pose.translation.x, -part.pose.translation.y, -part.pose.translation.z));
-        // 先逆平移再逆偏航（与 place = T*R 互逆）。
         const gp_Trsf toLocal = invRotate.Multiplied(invTranslate);
         BRepBuilderAPI_Copy copier(m_compensationSolidMm);
         TopoDS_Shape localShape = copier.Shape();
@@ -446,37 +467,121 @@ layout::PlacedPart MainDataFlow::makeSecondPassPart() const {
             BRepBuilderAPI_Transform xform(localShape, toLocal, Standard_True);
             localShape = xform.Shape();
             if (!localShape.IsNull()) {
-                part.localBox = localAabbFromShapeBottomSectionMm(localShape);
+                part.localBox = localAabbFromShapeMm(localShape);
+                m_secondPassSupportSizingBox = localAabbFromShapeBottomSectionMm(localShape);
                 return part;
             }
         }
-        // 构局部盒失败：第二遍仍失败闭门（不退 loft）。
-        part.localBox = m_localBox;
+        m_secondPassLocalBoxFailed = true;
+        m_secondPassLocalBoxFailNote = "second-pass-local-box-failed;not-first-pass-localbox-fallback";
+        part.localBox = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        m_secondPassSupportSizingBox = part.localBox;
         return part;
     }
     const std::vector<export_::StlTriangle> tris = makeCompensationLoftTriangles();
     const layout::WorldAabbMm localAabb = export_::aabbOfTriangles(tris);
     part.localBox = layout::LocalAabbMm{{localAabb.min.x, localAabb.min.y, localAabb.min.z},
                                         {localAabb.max.x, localAabb.max.y, localAabb.max.z}};
+    m_secondPassSupportSizingBox = part.localBox;
     return part;
 }
 
-bool MainDataFlow::runSecondPassChecks() {
+std::string MainDataFlow::mapSecondPassGateMarkers(bool layoutOk, bool supportOk,
+                                                   EnvelopeVerdict layoutVerdict,
+                                                   EnvelopeVerdict supportVerdict,
+                                                   const std::string& supportMessage) {
+    std::ostringstream note;
+    if (layoutOk && supportOk) {
+        note << "second-pass-envelope-ok";
+        return note.str();
+    }
+    if (!layoutOk) {
+        if (layoutVerdict == EnvelopeVerdict::RejectZTopFull ||
+            layoutVerdict == EnvelopeVerdict::RejectExceedsZ) {
+            note << "second-pass-z-top-full";
+        } else {
+            note << "second-pass-envelope-overflow";
+        }
+    }
+    if (!supportOk) {
+        if (!note.str().empty()) {
+            note << ";";
+        }
+        if (supportMessage.find("second-pass-obvious-interference") != std::string::npos ||
+            supportMessage.find("明显交叉") != std::string::npos ||
+            supportMessage.find("进入已摆放形体内部") != std::string::npos ||
+            supportMessage.find("支撑世界包围盒交叉") != std::string::npos) {
+            note << "second-pass-obvious-interference";
+        } else if (supportVerdict == EnvelopeVerdict::RejectZTopFull ||
+                   supportVerdict == EnvelopeVerdict::RejectExceedsZ) {
+            note << "second-pass-z-top-full";
+        } else if (supportVerdict != EnvelopeVerdict::Accept) {
+            note << "second-pass-envelope-overflow";
+        } else {
+            note << "second-pass-obvious-interference";
+        }
+    }
+    return note.str();
+}
+
+bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
+    if (regenerateSupports) {
+        m_layout2.clear();
+        m_support2.clear();
+    }
+    const layout::PlacedPart secondFull = makeSecondPassPart();
+    if (m_secondPassLocalBoxFailed) {
+        std::ostringstream note;
+        note << "layout=fail; support=fail; " << m_secondPassLocalBoxFailNote
+             << "; editable-adjust-available;not-full-auto-regen";
+        if (m_openedSource) {
+            note << "; not-real-compensation-mesh-support";
+        }
+        record(FlowStage::SecondLayoutSupportCheck, false, note.str());
+        m_secondPassOk = false;
+        m_compensationSolidContact = false;
+        return false;
+    }
+
     m_layout2.clear();
-    m_support2.clear();
-    const layout::PlacedPart second = makeSecondPassPart();
-    m_layout2.placePart(second);
+    m_layout2.placePart(secondFull);
     const auto layoutCheck = m_layout2.check();
 
-    m_support2.setFixturePart(second);
+    // 另用补偿 Solid 完整世界 AABB 对照缸体（不得只靠近底缩盒过闸）。
+    EnvelopeVerdict solidEnvelope = EnvelopeVerdict::Accept;
+    if (m_openedSource && !m_compensationSolidMm.IsNull()) {
+        Bnd_Box solidBox;
+        BRepBndLib::Add(m_compensationSolidMm, solidBox);
+        solidBox.SetGap(0.0);
+        if (!solidBox.IsVoid()) {
+            const layout::WorldAabbMm solidWorld{
+                {solidBox.CornerMin().X(), solidBox.CornerMin().Y(), solidBox.CornerMin().Z()},
+                {solidBox.CornerMax().X(), solidBox.CornerMax().Y(), solidBox.CornerMax().Z()}};
+            solidEnvelope =
+                checkConservativeAabbExtentsMm(solidWorld.sizeX(), solidWorld.sizeY(), solidWorld.sizeZ());
+            if (solidEnvelope == EnvelopeVerdict::Accept) {
+                if (solidWorld.min.x < 0.0 || solidWorld.min.y < 0.0 || solidWorld.min.z < 0.0 ||
+                    solidWorld.max.x > BuildEnvelopeMm::kWidthX ||
+                    solidWorld.max.y > BuildEnvelopeMm::kDepthY) {
+                    solidEnvelope = EnvelopeVerdict::RejectExceedsXY;
+                } else if (solidWorld.max.z > BuildEnvelopeMm::kHeightZ) {
+                    solidEnvelope = EnvelopeVerdict::RejectExceedsZ;
+                } else if (solidWorld.max.z == BuildEnvelopeMm::kHeightZ) {
+                    solidEnvelope = EnvelopeVerdict::RejectZTopFull;
+                }
+            }
+        }
+    }
+
+    layout::PlacedPart secondSizing = secondFull;
+    secondSizing.localBox = m_secondPassSupportSizingBox;
+
     bool compensationSolidReady = false;
     if (m_openedSource) {
-        // 第二遍 opened：打在分层截面取反 Solid 上（方案 S 面接触只换几何；非真实补偿网格支撑）。
-        // 构体失败不得静默退 loft / 世界 AABB。
         if (m_compensationSolidMm.IsNull()) {
             std::ostringstream note;
-            note << "layout=" << (layoutCheck.mayExport() ? "pass" : "fail")
-                 << "; support=fail; compensation-solid-missing;非 loft 回退;not-loft-prism-fallback;"
+            note << "layout=fail; support=fail; compensation-solid-missing;非 loft "
+                    "回退;not-loft-prism-fallback;"
                     "not-aabb-fallback;not-real-compensation-mesh-support;"
                     "editable-adjust-available;not-full-auto-regen";
             record(FlowStage::SecondLayoutSupportCheck, false, note.str());
@@ -484,13 +589,12 @@ bool MainDataFlow::runSecondPassChecks() {
             m_compensationSolidContact = false;
             return false;
         }
-        // 补偿 Solid 已在成形板系，直接作为第二遍接触对象（不再二次 pose）。
         BRepBuilderAPI_Copy copier(m_compensationSolidMm);
         const TopoDS_Shape placedSolid = copier.Shape();
         if (placedSolid.IsNull()) {
             std::ostringstream note;
-            note << "layout=" << (layoutCheck.mayExport() ? "pass" : "fail")
-                 << "; support=fail; compensation-solid-copy-failed;非 loft 回退;not-loft-prism-fallback;"
+            note << "layout=fail; support=fail; compensation-solid-copy-failed;非 loft "
+                    "回退;not-loft-prism-fallback;"
                     "not-aabb-fallback;not-real-compensation-mesh-support;"
                     "editable-adjust-available;not-full-auto-regen";
             record(FlowStage::SecondLayoutSupportCheck, false, note.str());
@@ -498,45 +602,83 @@ bool MainDataFlow::runSecondPassChecks() {
             m_compensationSolidContact = false;
             return false;
         }
-        m_support2.setPlacedFixtureShapeMm(placedSolid);
-        m_support2.setLoftBodyContact(false);
+        if (regenerateSupports) {
+            m_support2.setFixturePart(secondSizing);
+            m_support2.setPlacedFixtureShapeMm(placedSolid);
+            m_support2.setLoftBodyContact(false);
+            if (!(secondFull.pose.translation.z > 0.0) &&
+                secondFull.localBox.min.z + secondFull.pose.translation.z <= 0.0) {
+                // 底面在 z=0：可能无支撑；仍以包络失败为主闸。
+            } else {
+                (void)m_support2.generateEditableSupports();
+            }
+        } else {
+            m_support2.setPlacedFixtureShapeMm(placedSolid);
+            m_support2.setLoftBodyContact(false);
+        }
+        // 干涉/包络零件盒改回完整实体盒。
+        m_support2.setFixturePart(secondFull);
         compensationSolidReady = true;
         m_compensationSolidContact = true;
     } else {
-        m_support2.clearPlacedFixtureShapeMm();
         m_compensationSolidContact = false;
-    }
-    if (!(second.pose.translation.z > 0.0) && second.localBox.min.z + second.pose.translation.z <= 0.0) {
-        // 顶满夹具底面可能在 z=0，支撑生成可能为 0；仍以排版包络失败为主闸门。
-    } else {
-        (void)m_support2.generateEditableSupports();
+        if (regenerateSupports) {
+            m_support2.setFixturePart(secondFull);
+            m_support2.clearPlacedFixtureShapeMm();
+            if (!(secondFull.pose.translation.z > 0.0) &&
+                secondFull.localBox.min.z + secondFull.pose.translation.z <= 0.0) {
+            } else {
+                (void)m_support2.generateEditableSupports();
+            }
+        } else {
+            m_support2.setFixturePart(secondFull);
+        }
     }
 
-    if (m_forceSecondInterference && m_support2.supportCount() > 0) {
+    if (regenerateSupports && m_forceSecondInterference && m_support2.supportCount() > 0) {
         const std::string id = m_support2.supports().front().id;
         layout::RigidPoseMm pose = m_support2.supports().front().pose;
-        // 明显穿入零件（超出接触/附着带）。
         (void)m_support2.setGeometry(id, layout::makeBoxFromOrigin(16.0, 4.0, m_partTz + 20.0), pose);
     }
 
     const auto supportCheck = m_support2.check();
-    // 第二遍：包络/干涉检查 + 可编辑调整入口；超包络或明显干涉不得导出。
-    // 不作全自动重生成。顶满时支撑可能为空集合，仍视为未通过。
-    const bool layoutOk = layoutCheck.mayExport();
+    const bool layoutOk = layoutCheck.mayExport() && solidEnvelope == EnvelopeVerdict::Accept;
     const bool supportOk = supportCheck.mayExport();
     const bool ok = layoutOk && supportOk;
+
+    EnvelopeVerdict layoutVerdict = layoutCheck.envelopeVerdict;
+    if (layoutCheck.mayExport() && solidEnvelope != EnvelopeVerdict::Accept) {
+        layoutVerdict = solidEnvelope;
+    }
+
     std::ostringstream note;
     note << "layout=" << (layoutOk ? "pass" : "fail") << "; support=" << (supportOk ? "pass" : "fail")
          << "; editable-adjust-available;not-full-auto-regen";
+    if (compensationSolidReady) {
+        const std::string gate = mapSecondPassGateMarkers(layoutOk, supportOk, layoutVerdict,
+                                                          supportCheck.envelopeVerdict, supportCheck.message);
+        if (!gate.empty()) {
+            note << "; " << gate;
+        }
+        note << "; compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
+    } else if (!ok) {
+        // 合成失败路径：可含可检索闸门字样，但不得冒充 opened 加固成功 second-pass-envelope-ok。
+        if (!layoutOk && (layoutVerdict == EnvelopeVerdict::RejectZTopFull ||
+                          layoutVerdict == EnvelopeVerdict::RejectExceedsZ)) {
+            note << "; second-pass-z-top-full";
+        } else if (!layoutOk) {
+            note << "; second-pass-envelope-overflow";
+        }
+        if (!supportOk && supportCheck.message.find("明显交叉") != std::string::npos) {
+            note << "; second-pass-obvious-interference";
+        }
+    }
     if (!supportOk) {
         note << "; support-detail=" << supportCheck.message;
         note << "; support-count=" << m_support2.supportCount();
         if (m_support2.lastGenerateRejectedNonPlanarBottom()) {
             note << "; non-planar-bottom";
         }
-    }
-    if (compensationSolidReady) {
-        note << "; compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
     }
     record(FlowStage::SecondLayoutSupportCheck, ok, note.str());
     m_secondPassOk = ok;
@@ -826,12 +968,59 @@ bool MainDataFlow::runMainPath() {
     return runSliceAndPack();
 }
 
+bool MainDataFlow::secondPassSuppress(const std::string& id) {
+    if (!m_support2.suppress(id)) {
+        return false;
+    }
+    m_secondPassProgrammaticEdit = true;
+    return true;
+}
+
+bool MainDataFlow::secondPassUnsuppress(const std::string& id) {
+    if (!m_support2.unsuppress(id)) {
+        return false;
+    }
+    m_secondPassProgrammaticEdit = true;
+    return true;
+}
+
+bool MainDataFlow::secondPassAdjust(const std::string& id, double offsetXMm, double offsetYMm,
+                                    double sectionXMm, double sectionYMm) {
+    if (!m_support2.adjust(id, offsetXMm, offsetYMm, sectionXMm, sectionYMm)) {
+        return false;
+    }
+    m_secondPassProgrammaticEdit = true;
+    return true;
+}
+
+bool MainDataFlow::secondPassSetGeometry(const std::string& id, layout::LocalAabbMm box,
+                                         layout::RigidPoseMm pose) {
+    if (!m_support2.setGeometry(id, std::move(box), pose)) {
+        return false;
+    }
+    m_secondPassProgrammaticEdit = true;
+    return true;
+}
+
 bool MainDataFlow::applySecondPassEditableAdjust() {
-    // 可编辑调整：清除测试注入的失败条件，重放第二遍校核。不是全自动重生成。
+    // 须先经 SupportPlan API 可编程调整；仅清测试注入不算已调整。非全自动重生成、非 GUI。
+    if (!m_secondPassProgrammaticEdit) {
+        record(FlowStage::SecondEditableAdjust, false,
+               "editable-adjust-rejected;not-test-hook-clear-only;editable-adjust-available;"
+               "not-full-auto-regen;not-gui");
+        return false;
+    }
     m_forceSecondEnvelopeFail = false;
     m_forceSecondInterference = false;
-    const bool ok = runSecondPassChecks();
-    record(FlowStage::SecondEditableAdjust, ok, "programmable-editable-adjust;not-full-auto-regen;not-gui");
+    m_forceSecondLocalBoxFail = false;
+    m_secondPassProgrammaticEdit = false;
+    const bool ok = runSecondPassChecks(/*regenerateSupports=*/false);
+    record(FlowStage::SecondEditableAdjust, ok,
+           "programmable-editable-adjust;support-plan-api-edit;not-full-auto-regen;not-gui;"
+           "editable-adjust-available");
+    if (!ok) {
+        m_mayExport = false;
+    }
     return ok;
 }
 

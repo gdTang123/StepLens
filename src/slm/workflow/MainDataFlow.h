@@ -4,6 +4,7 @@
 #include "slm/deform/DeformPrediction.h"
 #include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPack.h"
+#include "slm/geom/BuildEnvelope.h"
 #include "slm/layout/LayoutPlan.h"
 #include "slm/layout/LayoutTypes.h"
 #include "slm/slice/SlicePreview.h"
@@ -64,13 +65,24 @@ public:
     // 测试闸门注入（非 GUI）。
     void setSecondPassEnvelopeOverflowForTest(bool enabled);
     void setSecondPassInterferenceForTest(bool enabled);
+    void setSecondPassLocalBoxFailForTest(bool enabled);
     void setSliceEmptyLayerForTest(bool enabled);
 
     // 按 ARCH 第 3 节顺序跑主路径；任一闸门失败返回 false，且不得导出。
     [[nodiscard]] bool runMainPath();
 
     // 第二遍可编辑调整后重新校核（可编程入口，非全自动重生成、非 GUI）。
+    // 须先经 secondPassSuppress / secondPassAdjust / secondPassSetGeometry 之一改过支撑；
+    // 仅清测试注入不算已调整。
     [[nodiscard]] bool applySecondPassEditableAdjust();
+
+    // 文档化 SupportPlan API 包装：标记可编程编辑后供 applySecondPassEditableAdjust 重校。
+    [[nodiscard]] bool secondPassSuppress(const std::string& id);
+    [[nodiscard]] bool secondPassUnsuppress(const std::string& id);
+    [[nodiscard]] bool secondPassAdjust(const std::string& id, double offsetXMm, double offsetYMm,
+                                        double sectionXMm, double sectionYMm);
+    [[nodiscard]] bool secondPassSetGeometry(const std::string& id, layout::LocalAabbMm box,
+                                             layout::RigidPoseMm pose);
 
     // 在主路径闸门通过后继续切片与任务包准备（用于「先失败再调整」测试）。
     [[nodiscard]] bool continueAfterSecondPassOk();
@@ -104,12 +116,17 @@ public:
 private:
     void record(FlowStage stage, bool ok, std::string note);
     [[nodiscard]] layout::PlacedPart makeFirstPassPart() const;
-    [[nodiscard]] layout::PlacedPart makeSecondPassPart() const;
+    [[nodiscard]] layout::PlacedPart makeSecondPassPart();
     // 合成/对照：取反点放样网格。opened 成功交付不得走此路径。
     [[nodiscard]] std::vector<export_::StlTriangle> makeCompensationLoftTriangles() const;
-    [[nodiscard]] bool runSecondPassChecks();
+    // regenerateSupports=false：保留已编辑支撑，只重放校核（可编辑调整路径）。
+    [[nodiscard]] bool runSecondPassChecks(bool regenerateSupports = true);
     [[nodiscard]] bool runSliceAndPack();
     void prepareTaskPackRoles();
+    [[nodiscard]] static std::string mapSecondPassGateMarkers(bool layoutOk, bool supportOk,
+                                                              EnvelopeVerdict layoutVerdict,
+                                                              EnvelopeVerdict supportVerdict,
+                                                              const std::string& supportMessage);
 
     layout::LayoutPlan m_layout1;
     support::SupportPlan m_support1;
@@ -125,11 +142,16 @@ private:
     bool m_mayExport = false;
     bool m_secondPassOk = false;
     bool m_compensationSolidContact = false;
-    TopoDS_Shape m_compensationSolidMm; // opened 交付：局部系取反 Solid
+    TopoDS_Shape m_compensationSolidMm; // opened 交付：板系取反 Solid
 
     bool m_forceSecondEnvelopeFail = false;
     bool m_forceSecondInterference = false;
+    bool m_forceSecondLocalBoxFail = false;
     bool m_forceSliceEmpty = false;
+    bool m_secondPassLocalBoxFailed = false;
+    bool m_secondPassProgrammaticEdit = false;
+    layout::LocalAabbMm m_secondPassSupportSizingBox{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    std::string m_secondPassLocalBoxFailNote;
 
     bool m_openedSource = false;
     layout::LocalAabbMm m_localBox{{0.0, 0.0, 0.0}, {40.0, 4.0, 4.0}};
