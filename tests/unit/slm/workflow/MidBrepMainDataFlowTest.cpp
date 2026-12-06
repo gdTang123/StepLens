@@ -365,15 +365,23 @@ TEST(SlmMidBrepMainDataFlow, SyntheticPathHasNoOpenedMidReloadMark) {
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 }
 
-TEST(SlmMidBrepMainDataFlow, MissingProcessDirFailsClosed) {
+TEST(SlmMidBrepMainDataFlow, OpenedAutoResolvesProcessDirWithoutInjection) {
+    // 方案 L：不设 midProcessDirectory、不调用 setMidProcessDirectory，仍须自动解析并走完 K。
     const auto dir = tempDir();
-    const auto original = dir / "mid-no-dir.step";
+    const auto original = dir / "mid-auto-dir.step";
+    const auto packDir = dir / "pack-mid-auto-dir";
+    std::filesystem::remove_all(packDir);
     ASSERT_TRUE(writeBoxStep(original));
+    const auto checksumBefore = steplens::slm::checksumFile(original);
+    ASSERT_TRUE(checksumBefore.has_value());
+
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
     const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
         *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
     ASSERT_TRUE(extracted.has_value());
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
     cfg.localBoxMm = extracted->aabb.localBoxMm;
@@ -382,15 +390,105 @@ TEST(SlmMidBrepMainDataFlow, MissingProcessDirFailsClosed) {
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
-    // 故意不注入 midProcessDirectory。
+    cfg.checksum = *checksumBefore;
+    // 故意不注入 midProcessDirectory，也不调用 setMidProcessDirectory。
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
+    ASSERT_TRUE(flow.runMainPath()) << flow.serializeTrace();
+    EXPECT_TRUE(flow.mayExport());
+    EXPECT_TRUE(flow.midBrepReloadedCompensation());
+    EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
+    EXPECT_FALSE(flow.midProcessDirectory().empty());
+
+    const auto partBrep = flow.midProcessDirectory() / "mid-part-process.brep";
+    const auto compBrep = flow.midProcessDirectory() / "mid-compensation-solid.brep";
+    EXPECT_TRUE(std::filesystem::is_regular_file(partBrep));
+    EXPECT_TRUE(std::filesystem::is_regular_file(compBrep));
+    EXPECT_NE(partBrep.lexically_normal(), compBrep.lexically_normal());
+    EXPECT_NE(flow.midProcessDirectory().u8string().find(u8"mid-brep-process"), std::u8string::npos);
+
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("mid-brep-process-dir-auto-resolved"), std::string::npos);
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
+    EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-process-dir-missing"), std::string::npos);
+
+    ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
+TEST(SlmMidBrepMainDataFlow, ForcedAutoResolveFailClosesNoMemoryFallback) {
+    const auto dir = tempDir();
+    const auto original = dir / "mid-auto-fail.step";
+    const auto packDir = dir / "pack-mid-auto-fail";
+    std::filesystem::remove_all(packDir);
+    ASSERT_TRUE(writeBoxStep(original));
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
+        *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
+    ASSERT_TRUE(extracted.has_value());
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::OpenedAabbFlowConfig cfg;
+    cfg.localBoxMm = extracted->aabb.localBoxMm;
+    cfg.pose = extracted->aabb.suggestedPose;
+    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.partId = "opened-step";
+    cfg.sourcePath = original;
+    cfg.openFormat = "step";
+    cfg.checksum = session->original().checksum;
+    // 空目录 + 强制自动解析失败。
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(std::move(cfg));
+    flow.setForceMidBrepAutoResolveFailForTest(true);
     EXPECT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());
+    EXPECT_FALSE(flow.midBrepReloadedCompensation());
+    EXPECT_FALSE(traceHasOpenedSecondPassOrSliceSuccess(flow));
+    EXPECT_NE(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
     const std::string trace = flow.serializeTrace();
-    EXPECT_NE(trace.find("mid-brep-process-dir-missing"), std::string::npos);
+    EXPECT_NE(trace.find("mid-brep-process-dir-auto-resolve-failed"), std::string::npos);
     EXPECT_NE(trace.find("not-memory-only-second-pass-fallback"), std::string::npos);
+    EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
+TEST(SlmMidBrepMainDataFlow, ExplicitInjectionSkipsAutoResolvedMarker) {
+    // 显式合法目录：与方案 K 一致，不强制出现 auto-resolved 字样。
+    const auto dir = tempDir();
+    const auto original = dir / "mid-explicit.step";
+    const auto midDir = dir / "mid-explicit-process";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
+    ASSERT_TRUE(writeBoxStep(original));
+    const auto checksumBefore = steplens::slm::checksumFile(original);
+    ASSERT_TRUE(checksumBefore.has_value());
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
+        *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
+    ASSERT_TRUE(extracted.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(makeOpenedCfg(*extracted, original, midDir, *checksumBefore));
+    ASSERT_TRUE(flow.runMainPath()) << flow.serializeTrace();
+    EXPECT_TRUE(flow.mayExport());
+    EXPECT_TRUE(flow.midBrepReloadedCompensation());
+    const auto partBrep = midDir / "mid-part-process.brep";
+    const auto compBrep = midDir / "mid-compensation-solid.brep";
+    EXPECT_TRUE(std::filesystem::is_regular_file(partBrep));
+    EXPECT_TRUE(std::filesystem::is_regular_file(compBrep));
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
+    EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-process-dir-auto-resolved"), std::string::npos);
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }

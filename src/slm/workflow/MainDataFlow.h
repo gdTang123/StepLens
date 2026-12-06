@@ -50,7 +50,7 @@ struct OpenedAabbFlowConfig {
     std::string openFormat;
     std::string checksum;
     std::string rotationLimitNote = "world-aabb-only;explicit-pose;no-silent-yaw-from-general-assembly-trsf";
-    // 过程中间 BREP 目录（测例/调用方注入）。opened 成功中段必填；非上机 BREP。
+    // 过程中间 BREP 目录（测例/调用方显式注入；空则方案 L 在 persist 内自动解析）。非上机 BREP。
     std::filesystem::path midProcessDirectory;
 };
 
@@ -77,13 +77,17 @@ public:
     void setForceMissingCompensationSolidAtSliceForTest(bool enabled);
 
     // 方案 K：过程中间 BREP 目录（也可经 OpenedAabbFlowConfig.midProcessDirectory 注入）。
+    // 方案 L：未显式注入时由 persist 自动解析 temp/.../mid-brep-process/<identity>；显式非空不覆盖。
     void setMidProcessDirectory(std::filesystem::path directory);
+    [[nodiscard]] const std::filesystem::path& midProcessDirectory() const noexcept;
     void setForceMidBrepWriteFailForTest(bool enabled);
     void setForceMidBrepReloadFailForTest(bool enabled);
     void setForceMidBrepReloadNonSolidForTest(bool enabled);
     void setForceMidBrepCorruptFileBeforeReloadForTest(bool enabled);
     void setForceMidBrepSameRolePathsForTest(bool enabled);
     void setForceMidBrepWriteOriginalPathForTest(bool enabled);
+    // 方案 L：强制自动解析失败（测钩）；仅空目录路径生效。
+    void setForceMidBrepAutoResolveFailForTest(bool enabled);
 
     // 按 ARCH 第 3 节顺序跑主路径；任一闸门失败返回 false，且不得导出。
     [[nodiscard]] bool runMainPath();
@@ -148,7 +152,10 @@ private:
     [[nodiscard]] bool runSecondPassChecks(bool regenerateSupports = true);
     [[nodiscard]] bool runSliceAndPack();
     // 方案 K：写出过程中间 BREP 并重载补偿驱动；失败闭合，禁止内存回退。
+    // 方案 L：空过程目录时先自动解析合法目录，再走 K。
     [[nodiscard]] bool persistAndReloadMidCompensationBrep();
+    // 方案 L：仅当 m_midProcessDirectory 为空时解析；失败返回 false 且 why 供 failClosed。
+    [[nodiscard]] bool autoResolveMidProcessDirectoryIfEmpty(std::string& failWhy);
     void prepareTaskPackRoles();
     [[nodiscard]] static std::string mapSecondPassGateMarkers(bool layoutOk, bool supportOk,
                                                               EnvelopeVerdict layoutVerdict,
@@ -185,6 +192,8 @@ private:
     bool m_forceMidBrepCorruptBeforeReload = false;
     bool m_forceMidBrepSameRolePaths = false;
     bool m_forceMidBrepWriteOriginalPath = false;
+    bool m_forceMidBrepAutoResolveFail = false;
+    bool m_midProcessDirectoryAutoResolved = false;
     bool m_slicedCompensationSolid = false;
     bool m_secondPassLocalBoxFailed = false;
     bool m_secondPassProgrammaticEdit = false;
