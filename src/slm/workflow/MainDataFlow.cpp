@@ -291,6 +291,9 @@ void MainDataFlow::reset() {
     m_forceSecondInterference = false;
     m_forceSecondLocalBoxFail = false;
     m_forceSliceEmpty = false;
+    m_forceCompensationSliceCopyFail = false;
+    m_forceMissingCompensationAtSlice = false;
+    m_slicedCompensationSolid = false;
     m_secondPassLocalBoxFailed = false;
     m_secondPassProgrammaticEdit = false;
     m_secondPassLocalBoxFailNote.clear();
@@ -354,6 +357,14 @@ void MainDataFlow::setSliceEmptyLayerForTest(bool enabled) {
     m_forceSliceEmpty = enabled;
 }
 
+void MainDataFlow::setForceCompensationSliceCopyFailForTest(bool enabled) {
+    m_forceCompensationSliceCopyFail = enabled;
+}
+
+void MainDataFlow::setForceMissingCompensationSolidAtSliceForTest(bool enabled) {
+    m_forceMissingCompensationAtSlice = enabled;
+}
+
 void MainDataFlow::record(FlowStage stage, bool ok, std::string note) {
     FlowStepRecord r;
     r.stage = stage;
@@ -410,6 +421,14 @@ const support::SupportPlan& MainDataFlow::secondPassSupportPlan() const noexcept
 
 const slice::SlicePreview& MainDataFlow::slicePreview() const noexcept {
     return m_slice;
+}
+
+bool MainDataFlow::hasCompensationSolidMm() const noexcept {
+    return !m_compensationSolidMm.IsNull();
+}
+
+const TopoDS_Shape& MainDataFlow::compensationSolidMm() const noexcept {
+    return m_compensationSolidMm;
 }
 
 layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
@@ -765,7 +784,9 @@ void MainDataFlow::prepareTaskPackRoles() {
 
 bool MainDataFlow::runSliceAndPack() {
     m_slice.clear();
-    // D1：opened 已标记但工艺形体为空时，禁止静默退回第二遍世界 AABB 矩形层。
+    m_slicedCompensationSolid = false;
+    // D1：opened 已标记但打开件形体为空时，禁止静默退回第二遍世界 AABB 矩形层。
+    // 不得借 D1 退回补偿 AABB 冒充成功；失败诚实字样可保留 slice-opens-part-not-compensation。
     if (m_openedSource && m_placedShapeMm.IsNull()) {
         record(FlowStage::SlicePreview, false,
                "opened-without-placed-shape;d1-reject;not-second-pass-aabb-prism;"
@@ -778,26 +799,69 @@ bool MainDataFlow::runSliceAndPack() {
         // 测试夹具：空层（仅合成 AABB 棱柱路径；opened 已在上方闭门）。
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.0}, {30.0, 20.0, 0.12}});
         m_slice.addSolidPrism(layout::WorldAabbMm{{10.0, 10.0, 0.30}, {30.0, 20.0, 0.42}});
-    } else if (!m_placedShapeMm.IsNull()) {
-        // opened：切已摆放毫米形体，不是第二遍补偿世界 AABB，也不是补偿网格。
-        m_slice.setPlacedShapeMm(m_placedShapeMm);
+    } else if (m_openedSource) {
+        // 方案 J：opened 成功路径切第二遍已持有补偿 Solid，禁止静默退回打开件或 AABB。
+        if (m_forceMissingCompensationAtSlice) {
+            m_compensationSolidMm.Nullify();
+        }
+        if (m_compensationSolidMm.IsNull() || m_forceCompensationSliceCopyFail) {
+            const char* why = m_compensationSolidMm.IsNull() ? "compensation-solid-missing-at-slice"
+                                                             : "compensation-solid-slice-copy-failed";
+            record(FlowStage::SlicePreview, false,
+                   std::string(why) + ";slice-fail;not-opened-part-slice-fallback;not-second-pass-aabb-prism;"
+                                      "not-machine-ready-slice;not-real-mesh-two-pass;"
+                                      "not-LOCK-ARCH-1-or-3-unconditional-close");
+            m_mayExport = false;
+            return false;
+        }
+        BRepBuilderAPI_Copy copier(m_compensationSolidMm);
+        const TopoDS_Shape sliced = copier.Shape();
+        if (sliced.IsNull()) {
+            record(FlowStage::SlicePreview, false,
+                   "compensation-solid-slice-copy-failed;slice-fail;not-opened-part-slice-fallback;"
+                   "not-second-pass-aabb-prism;not-machine-ready-slice;not-real-mesh-two-pass;"
+                   "not-LOCK-ARCH-1-or-3-unconditional-close");
+            m_mayExport = false;
+            return false;
+        }
+        m_slice.setPlacedShapeMm(sliced);
+        m_slice.markSlicingCompensationSolid(true);
     } else {
-        // 合成夹具（m_openedSource==false）：第二遍世界 AABB 矩形层。
+        // 合成夹具（m_openedSource==false）：第二遍世界 AABB 矩形层对照。
         const layout::PlacedPart second = makeSecondPassPart();
         const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(second.localBox, second.pose);
         m_slice.addSolidPrism(world);
     }
     m_slice.rebuildLayers();
     const auto sliceCheck = m_slice.check();
+    if (m_openedSource && m_slice.slicingCompensationSolid() && !sliceCheck.mayExport()) {
+        // 截面不能形成可导出预览：失败闭门，禁止退回打开件「切出层来就算过」。
+        record(FlowStage::SlicePreview, false,
+               sliceCheck.message +
+                   ";compensation-solid-slice-not-exportable;not-opened-part-slice-fallback;"
+                   "not-second-pass-aabb-prism;not-machine-ready-slice;not-real-mesh-two-pass;"
+                   "not-LOCK-ARCH-1-or-3-unconditional-close");
+        m_mayExport = false;
+        return false;
+    }
     {
         std::ostringstream note;
         note << sliceCheck.message << "; layer_thickness_mm=" << ProcessWindowRecord::layerThicknessMm()
              << "; layer_merge=none; not-machine-ready-slice; not-CLI; not-SLC; not-MakeStar-executable"
-             << "; not-real-mesh-two-pass; not-LOCK-ARCH-1-or-3-unconditional-close"
-             << "; slice-opens-part-not-compensation"
-             << "; source="
-             << (m_slice.hasPlacedShapeMm() ? "opened-brep-horizontal-section"
-                                            : "synthetic-or-second-pass-aabb-prism");
+             << "; not-real-mesh-two-pass; not-LOCK-ARCH-1-or-3-unconditional-close";
+        if (m_slice.slicingCompensationSolid()) {
+            note << "; slice-compensation-solid"
+                 << "; source=compensation-solid-horizontal-section"
+                 << "; already-placed-compensation-solid";
+            m_slicedCompensationSolid = sliceCheck.mayExport();
+        } else if (m_slice.hasPlacedShapeMm()) {
+            // 不应再作为 opened 成功主路径；保留字样仅供非工作流单元对照。
+            note << "; slice-opens-part-not-compensation"
+                 << "; source=opened-brep-horizontal-section";
+        } else {
+            note << "; source=synthetic-or-second-pass-aabb-prism"
+                 << "; not-opened-compensation-solid-slice";
+        }
         record(FlowStage::SlicePreview, sliceCheck.mayExport(), note.str());
     }
     if (!sliceCheck.mayExport()) {
@@ -1041,7 +1105,15 @@ std::string MainDataFlow::serializeTrace() const {
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
-           "slice-opens-part-not-compensation;support-opened-face-contact";
+           "support-opened-face-contact";
+    if (m_slicedCompensationSolid) {
+        out << ";slice-compensation-solid;already-placed-compensation-solid";
+    } else if (m_openedSource) {
+        // opened 未成功切补偿时保留拒切/失败诚实字样，不得当作成功主标签。
+        out << ";slice-opens-part-not-compensation";
+    } else {
+        out << ";not-opened-compensation-solid-slice";
+    }
     if (!m_compensationSolidMm.IsNull()) {
         out << ";surface-inverse-solid;not-loft-prism-fallback;not-fem;not-calibrated";
     } else {

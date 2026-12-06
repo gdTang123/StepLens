@@ -29,9 +29,14 @@ public:
     void addSolidPrism(layout::WorldAabbMm worldBox);
 
     // opened 路径：设置已摆放毫米形体拷贝。与棱柱互斥；验收路径不得静默退回矩形。
+    // 默认视为打开件截面源（单元对照）；工作流切补偿 Solid 时须再标 markSlicingCompensationSolid。
     void setPlacedShapeMm(TopoDS_Shape shapeMm);
     void clearPlacedShapeMm();
     [[nodiscard]] bool hasPlacedShapeMm() const noexcept;
+
+    // 最小扩展：标明当前已摆放形体是第二遍补偿 Solid（成功字样用），不改截面算法。
+    void markSlicingCompensationSolid(bool enabled = true);
+    [[nodiscard]] bool slicingCompensationSolid() const noexcept;
 
     // 测试夹具：强制某一层截面为明显断开（未闭合轮廓）。
     void setForceBrokenContourOnLayer(int layerIndex);
@@ -70,6 +75,7 @@ private:
     TopoDS_Shape m_placedShapeMm;
     std::vector<SliceLayer> m_layers;
     int m_forceBrokenLayer = -1;
+    bool m_slicingCompensationSolid = false;
 };
 
 } // namespace steplens::slm::slice

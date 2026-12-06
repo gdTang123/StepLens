@@ -67,6 +67,10 @@ public:
     void setSecondPassInterferenceForTest(bool enabled);
     void setSecondPassLocalBoxFailForTest(bool enabled);
     void setSliceEmptyLayerForTest(bool enabled);
+    // 强制 opened 补偿 Solid 切片拷贝失败（禁止静默退回打开件）。
+    void setForceCompensationSliceCopyFailForTest(bool enabled);
+    // 切片入口再清空补偿 Solid（第二遍仍可用；测「无 Solid 闭门」，不得退回打开件）。
+    void setForceMissingCompensationSolidAtSliceForTest(bool enabled);
 
     // 按 ARCH 第 3 节顺序跑主路径；任一闸门失败返回 false，且不得导出。
     [[nodiscard]] bool runMainPath();
@@ -101,6 +105,10 @@ public:
 
     // 只读切片结果，供无头测例观察。不做 GUI 切片面板。
     [[nodiscard]] const slice::SlicePreview& slicePreview() const noexcept;
+
+    // 只读第二遍已持有补偿 Solid（板系）；测例对照打开件截面可区分性。
+    [[nodiscard]] bool hasCompensationSolidMm() const noexcept;
+    [[nodiscard]] const TopoDS_Shape& compensationSolidMm() const noexcept;
 
     [[nodiscard]] std::string serializeTrace() const;
     [[nodiscard]] std::vector<std::uint8_t> serializeFirstPassSourceSummary() const;
@@ -148,6 +156,9 @@ private:
     bool m_forceSecondInterference = false;
     bool m_forceSecondLocalBoxFail = false;
     bool m_forceSliceEmpty = false;
+    bool m_forceCompensationSliceCopyFail = false;
+    bool m_forceMissingCompensationAtSlice = false;
+    bool m_slicedCompensationSolid = false;
     bool m_secondPassLocalBoxFailed = false;
     bool m_secondPassProgrammaticEdit = false;
     layout::LocalAabbMm m_secondPassSupportSizingBox{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};

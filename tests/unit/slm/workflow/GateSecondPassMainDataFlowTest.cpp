@@ -219,6 +219,16 @@ TEST(SlmGateSecondPass, OpenedSuccessKeepsCompensationSolidMarkers) {
     EXPECT_NE(trace.find("not-loft-body-contact"), std::string::npos);
     EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos);
     EXPECT_NE(trace.find("surface-inverse-solid"), std::string::npos);
+    EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    bool sliceOkSeen = false;
+    for (const auto& r : flow.records()) {
+        if (r.stage == steplens::slm::workflow::FlowStage::SlicePreview && r.ok) {
+            sliceOkSeen = true;
+            EXPECT_NE(r.note.find("slice-compensation-solid"), std::string::npos);
+            EXPECT_EQ(r.note.find("slice-opens-part-not-compensation"), std::string::npos);
+        }
+    }
+    EXPECT_TRUE(sliceOkSeen);
     ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -232,6 +242,7 @@ TEST(SlmGateSecondPass, SyntheticPathHasNoOpenedGateSuccessMark) {
     EXPECT_EQ(trace.find("second-pass-envelope-ok"), std::string::npos);
     EXPECT_EQ(trace.find("compensation-solid-contact"), std::string::npos);
     EXPECT_EQ(trace.find("surface-inverse-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 }
 

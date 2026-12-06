@@ -127,10 +127,12 @@ void SlicePreview::clear() {
     m_placedShapeMm.Nullify();
     m_layers.clear();
     m_forceBrokenLayer = -1;
+    m_slicingCompensationSolid = false;
 }
 
 void SlicePreview::addSolidPrism(layout::WorldAabbMm worldBox) {
     m_placedShapeMm.Nullify();
+    m_slicingCompensationSolid = false;
     m_solids.push_back(SolidPrismMm{std::move(worldBox)});
     m_layers.clear();
 }
@@ -138,16 +140,26 @@ void SlicePreview::addSolidPrism(layout::WorldAabbMm worldBox) {
 void SlicePreview::setPlacedShapeMm(TopoDS_Shape shapeMm) {
     m_solids.clear();
     m_placedShapeMm = std::move(shapeMm);
+    m_slicingCompensationSolid = false;
     m_layers.clear();
 }
 
 void SlicePreview::clearPlacedShapeMm() {
     m_placedShapeMm.Nullify();
+    m_slicingCompensationSolid = false;
     m_layers.clear();
 }
 
 bool SlicePreview::hasPlacedShapeMm() const noexcept {
     return !m_placedShapeMm.IsNull();
+}
+
+void SlicePreview::markSlicingCompensationSolid(bool enabled) {
+    m_slicingCompensationSolid = enabled;
+}
+
+bool SlicePreview::slicingCompensationSolid() const noexcept {
+    return m_slicingCompensationSolid;
 }
 
 void SlicePreview::setForceBrokenContourOnLayer(int layerIndex) {
@@ -440,8 +452,13 @@ std::vector<std::uint8_t> SlicePreview::serializePreviewRecord() const {
     out << "steplens-slm-slice-v1\n";
     out << "status=unverified;not-machine-ready-slice;not-CLI;not-SLC;not-MakeStar-executable;"
            "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close\n";
-    out << "source=" << (hasPlacedShapeMm() ? "opened-brep-horizontal-section" : "synthetic-aabb-prism")
-        << ";slice-opens-part-not-compensation\n";
+    if (hasPlacedShapeMm() && m_slicingCompensationSolid) {
+        out << "source=compensation-solid-horizontal-section;slice-compensation-solid\n";
+    } else if (hasPlacedShapeMm()) {
+        out << "source=opened-brep-horizontal-section;slice-opens-part-not-compensation\n";
+    } else {
+        out << "source=synthetic-aabb-prism;not-opened-compensation-solid-slice\n";
+    }
     out << "device=" << deviceId() << "\n";
     out << "material=" << ProcessWindowRecord::material() << "\n";
     out << "layer_thickness_mm=" << layerThicknessMm() << "\n";
