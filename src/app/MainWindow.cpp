@@ -1056,11 +1056,14 @@ void MainWindow::showSlmWorkbenchPanel() {
 void MainWindow::closeEvent(QCloseEvent* event) {
     // STEPLENS_CLOSE_WHILE_BUSY 武装后必须走 busy 快退：后台加载可能在 close 投递前
     // 已 settle，若仍按 isSettled() 走普通关闭，隐藏窗体会留在 exec 里直到被测例杀掉。
+    // 无该环境变量时条件退化为 !isSettled()，日常关闭路径不变。
     const bool busyCloseArmed =
         m_closeWhileBusyArmed && qEnvironmentVariableIsSet("STEPLENS_CLOSE_WHILE_BUSY");
     if (m_pipeline && (busyCloseArmed || !m_pipeline->isSettled())) {
         lifecycleTrace("mainwindow-closeEvent-busy", "loading-or-releasing");
         event->ignore();
+        // 清回武装位，避免残留 env+armed 扩大后续关闭语义；非生产关闭契约。
+        m_closeWhileBusyArmed = false;
         endProcessNow();
         return;
     }

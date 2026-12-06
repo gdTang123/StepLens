@@ -116,28 +116,31 @@ TEST(SlmGateSecondPass, MidXyOverflowBlockedWhileBottomWouldFit) {
 TEST(SlmGateSecondPass, ZTopFullBlocksExport) {
     const auto dir = tempDir();
     const auto original = dir / "box-z.step";
-    ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 10.0, 30.0).Shape()));
+    // 真实几何：抬升后完整世界 AABB 的 max.z>420；第一遍故意只用矮盒过闸。
+    // 不靠 setSecondPassEnvelopeOverflowForTest 注入。
+    ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 10.0, 430.0).Shape()));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
-    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
-        *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
-    ASSERT_TRUE(extracted.has_value());
+    steplens::slm::layout::RigidPoseMm pose;
+    pose.translation = {10.0, 10.0, 5.0};
+    pose.yawRadians = 0.0;
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, pose);
+    ASSERT_TRUE(placed.has_value());
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
-    cfg.localBoxMm = extracted->aabb.localBoxMm;
-    cfg.pose = extracted->aabb.suggestedPose;
-    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.localBoxMm = steplens::slm::layout::makeBoxFromOrigin(10.0, 10.0, 30.0);
+    cfg.pose = pose;
+    cfg.placedShapeMm = *placed;
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
-    flow.setSecondPassEnvelopeOverflowForTest(true);
     ASSERT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());
     const std::string trace = flow.serializeTrace();
-    EXPECT_NE(trace.find("second-pass-z-top-full"), std::string::npos);
+    EXPECT_NE(trace.find("second-pass-z-top-full"), std::string::npos) << trace;
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }

@@ -260,6 +260,16 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return failEnvelope(EnvelopeVerdict::RejectZTopFull, "支撑世界包围盒顶满 Z=420 mm");
         }
 
+        // opened：分类器 IN 须在「顶须贴 zmin」之前；否则 max.z>zmin+0.5 与贴顶前置互斥，枝不可达。
+        // 合法底面附着（顶在附着带内）不进入该采样，不得误杀。
+        if (hasFootprint &&
+            supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
+            result.status = SupportCheckStatus::InterferenceFailed;
+            result.message = "支撑在附着带以上进入已摆放形体内部;second-pass-obvious-interference;"
+                             "classifier-in-above-attachment-band";
+            return result;
+        }
+
         if (clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";
@@ -267,7 +277,7 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
 
         if (hasFootprint) {
-            // 顶面附着带：支撑顶须贴近形体 zmin。
+            // 顶面附着带：未穿入内部时，支撑顶仍须贴近形体 zmin（方案 S 面接触）。
             if (std::abs(world.max.z - footprintZmin) > kAttachmentBandMm + 1e-6) {
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
@@ -277,12 +287,6 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
                                                   footprintFaces)) {
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
-                return result;
-            }
-            // 附着带以上进入 Solid 内部（分类器 IN 且超 0.5 mm）→ 明显干涉；合法底面附着不误杀。
-            if (supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
-                result.status = SupportCheckStatus::InterferenceFailed;
-                result.message = "支撑在附着带以上进入已摆放形体内部;second-pass-obvious-interference";
                 return result;
             }
         }
