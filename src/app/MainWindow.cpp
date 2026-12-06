@@ -623,6 +623,9 @@ void MainWindow::openPath(const QString& file) {
         !m_pipeline->isSettled()) {
         m_closeWhileBusyArmed = true;
         lifecycleTrace("close-while-busy-request", "after-open");
+        // Viewer/QWindow 路径上 closeEvent 可能晚于 settle，或要等 exec 才投递。
+        // 先挂 0 延时兜底，再同步 close；closeEvent 以 armed 为准走 busy 快退。
+        QTimer::singleShot(0, this, &QWidget::close);
         close();
         return;
     }
@@ -1051,10 +1054,15 @@ void MainWindow::showSlmWorkbenchPanel() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (m_pipeline && !m_pipeline->isSettled()) {
+    // STEPLENS_CLOSE_WHILE_BUSY 武装后必须走 busy 快退：后台加载可能在 close 投递前
+    // 已 settle，若仍按 isSettled() 走普通关闭，隐藏窗体会留在 exec 里直到被测例杀掉。
+    const bool busyCloseArmed =
+        m_closeWhileBusyArmed && qEnvironmentVariableIsSet("STEPLENS_CLOSE_WHILE_BUSY");
+    if (m_pipeline && (busyCloseArmed || !m_pipeline->isSettled())) {
         lifecycleTrace("mainwindow-closeEvent-busy", "loading-or-releasing");
         event->ignore();
         endProcessNow();
+        return;
     }
     QMainWindow::closeEvent(event);
 }
