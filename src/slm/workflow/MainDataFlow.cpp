@@ -36,10 +36,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <system_error>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace steplens::slm::workflow {
 namespace {
@@ -89,6 +98,103 @@ bool sameFilesystemPath(const std::filesystem::path& a, const std::filesystem::p
         return ra.lexically_normal() == b.lexically_normal();
     }
     return ra == rb;
+}
+
+// 方案 L：打开件身份 → 稳定安全路径段（FNV-1a 64 十六进制；禁止空段/固定通配名冒充成功）。
+std::string midBrepProcessIdentitySegment(const std::string& material) {
+    if (material.empty()) {
+        return {};
+    }
+    std::uint64_t hash = 14695981039346656037ull;
+    constexpr std::uint64_t kPrime = 1099511628211ull;
+    for (unsigned char ch : material) {
+        hash ^= ch;
+        hash *= kPrime;
+    }
+    std::ostringstream out;
+    out << std::hex << std::nouppercase << std::setfill('0') << std::setw(16) << hash;
+    return out.str();
+}
+
+std::string normalizeSourcePathKey(const std::filesystem::path& sourcePath) {
+    if (sourcePath.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(sourcePath, ec);
+    return pathToUtf8(ec ? sourcePath.lexically_normal() : canon);
+}
+
+// 同 identity 固定文件名并发：独占锁文件；抢不到则失败闭合，禁止静默互盖后当成功。
+struct MidBrepProcessDirLock {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    [[nodiscard]] bool ok() const noexcept {
+        return handle != INVALID_HANDLE_VALUE;
+    }
+    MidBrepProcessDirLock() = default;
+    MidBrepProcessDirLock(const MidBrepProcessDirLock&) = delete;
+    MidBrepProcessDirLock& operator=(const MidBrepProcessDirLock&) = delete;
+    MidBrepProcessDirLock(MidBrepProcessDirLock&& other) noexcept : handle(other.handle) {
+        other.handle = INVALID_HANDLE_VALUE;
+    }
+    MidBrepProcessDirLock& operator=(MidBrepProcessDirLock&& other) noexcept {
+        if (this != &other) {
+            if (ok()) {
+                CloseHandle(handle);
+            }
+            handle = other.handle;
+            other.handle = INVALID_HANDLE_VALUE;
+        }
+        return *this;
+    }
+    ~MidBrepProcessDirLock() {
+        if (ok()) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+#else
+    std::ofstream stream;
+    [[nodiscard]] bool ok() const noexcept {
+        return static_cast<bool>(stream);
+    }
+    MidBrepProcessDirLock() = default;
+    MidBrepProcessDirLock(const MidBrepProcessDirLock&) = delete;
+    MidBrepProcessDirLock& operator=(const MidBrepProcessDirLock&) = delete;
+    MidBrepProcessDirLock(MidBrepProcessDirLock&&) noexcept = default;
+    MidBrepProcessDirLock& operator=(MidBrepProcessDirLock&&) noexcept = default;
+#endif
+};
+
+MidBrepProcessDirLock tryAcquireMidBrepProcessDirLock(const std::filesystem::path& directory) {
+    MidBrepProcessDirLock lock;
+    const std::filesystem::path lockPath = directory / "mid-brep-process.lock";
+#ifdef _WIN32
+    const std::wstring wide = lockPath.wstring();
+    lock.handle = CreateFileW(wide.c_str(), GENERIC_WRITE, 0 /* no share */, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+    lock.stream.open(lockPath, std::ios::binary | std::ios::trunc);
+#endif
+    return lock;
+}
+
+bool probeDirectoryWritable(const std::filesystem::path& directory) {
+    const std::filesystem::path probe = directory / "mid-brep-process-write-probe.tmp";
+    {
+        std::ofstream out(probe, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out << "probe\n";
+        if (!out) {
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(probe, ec);
+    return !ec || !std::filesystem::exists(probe);
 }
 
 bool shapeIsSolid(const TopoDS_Shape& shape) {
@@ -383,6 +489,8 @@ void MainDataFlow::reset() {
     m_forceMidBrepCorruptBeforeReload = false;
     m_forceMidBrepSameRolePaths = false;
     m_forceMidBrepWriteOriginalPath = false;
+    m_forceMidBrepAutoResolveFail = false;
+    m_midProcessDirectoryAutoResolved = false;
     m_slicedCompensationSolid = false;
     m_secondPassLocalBoxFailed = false;
     m_secondPassProgrammaticEdit = false;
@@ -407,6 +515,7 @@ void MainDataFlow::configureDefaultSyntheticFixture() {
     m_partId = "first-pass-fixture";
     m_sourcePath.clear();
     m_midProcessDirectory.clear();
+    m_midProcessDirectoryAutoResolved = false;
     m_sourceFormat.clear();
     m_sourceChecksum.clear();
     m_rotationLimitNote.clear();
@@ -431,6 +540,7 @@ void MainDataFlow::configureFromOpenedAabbMm(OpenedAabbFlowConfig config) {
     }
     m_sourcePath = std::move(config.sourcePath);
     m_midProcessDirectory = std::move(config.midProcessDirectory);
+    m_midProcessDirectoryAutoResolved = false;
     m_sourceFormat = std::move(config.openFormat);
     m_sourceChecksum = std::move(config.checksum);
     m_rotationLimitNote = std::move(config.rotationLimitNote);
@@ -466,6 +576,11 @@ void MainDataFlow::setForceMissingCompensationSolidAtSliceForTest(bool enabled) 
 
 void MainDataFlow::setMidProcessDirectory(std::filesystem::path directory) {
     m_midProcessDirectory = std::move(directory);
+    m_midProcessDirectoryAutoResolved = false;
+}
+
+const std::filesystem::path& MainDataFlow::midProcessDirectory() const noexcept {
+    return m_midProcessDirectory;
 }
 
 void MainDataFlow::setForceMidBrepWriteFailForTest(bool enabled) {
@@ -490,6 +605,10 @@ void MainDataFlow::setForceMidBrepSameRolePathsForTest(bool enabled) {
 
 void MainDataFlow::setForceMidBrepWriteOriginalPathForTest(bool enabled) {
     m_forceMidBrepWriteOriginalPath = enabled;
+}
+
+void MainDataFlow::setForceMidBrepAutoResolveFailForTest(bool enabled) {
+    m_forceMidBrepAutoResolveFail = enabled;
 }
 
 void MainDataFlow::record(FlowStage stage, bool ok, std::string note) {
@@ -682,8 +801,70 @@ std::string MainDataFlow::mapSecondPassGateMarkers(bool layoutOk, bool supportOk
     return note.str();
 }
 
+bool MainDataFlow::autoResolveMidProcessDirectoryIfEmpty(std::string& failWhy) {
+    // 方案 L：显式非空优先，不得被自动解析覆盖。
+    if (!m_midProcessDirectory.empty()) {
+        return true;
+    }
+    m_midProcessDirectoryAutoResolved = false;
+    if (m_forceMidBrepAutoResolveFail) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    const std::string pathKey = normalizeSourcePathKey(m_sourcePath);
+    std::string idTail;
+    if (!m_sourceChecksum.empty()) {
+        idTail = m_sourceChecksum;
+    } else if (!m_partId.empty() || !m_sourceFormat.empty()) {
+        idTail = m_partId + "+" + m_sourceFormat;
+    }
+    if (pathKey.empty() && idTail.empty()) {
+        // 身份无法导出稳定安全路径段：失败闭合，不得拼空段或固定通配名。
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    std::ostringstream material;
+    material << pathKey << '|' << idTail;
+    const std::string identity = midBrepProcessIdentitySegment(material.str());
+    if (identity.empty()) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    std::filesystem::path resolved;
+    try {
+        resolved = std::filesystem::temp_directory_path() / "StepLens" / "mid-brep-process" / identity;
+    } catch (const std::filesystem::filesystem_error&) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    if (!m_sourcePath.empty() && sameFilesystemPath(resolved, m_sourcePath)) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(resolved, ec);
+    if (ec || !std::filesystem::is_directory(resolved)) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+    if (!probeDirectoryWritable(resolved)) {
+        failWhy = "mid-brep-process-dir-auto-resolve-failed";
+        return false;
+    }
+
+    m_midProcessDirectory = std::move(resolved);
+    m_midProcessDirectoryAutoResolved = true;
+    return true;
+}
+
 bool MainDataFlow::persistAndReloadMidCompensationBrep() {
     // 方案 K：过程中间 BREP（BRepTools/.brep）≠ 上机 BREP；不得静默退回仅内存 Solid。
+    // 方案 L：空过程目录时先自动解析合法目录，再完整走 K。
     m_midBrepReloaded = false;
     m_compensationSolidMemoryCopyMm.Nullify();
 
@@ -706,8 +887,26 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
     if (m_compensationSolidMm.IsNull()) {
         return failClosed("mid-brep-compensation-solid-missing");
     }
+
+    // Solid 非空之后、拼中段路径之前：空目录自动解析（显式非空不覆盖）。
+    {
+        std::string resolveWhy;
+        if (!autoResolveMidProcessDirectoryIfEmpty(resolveWhy)) {
+            return failClosed(resolveWhy.empty() ? "mid-brep-process-dir-auto-resolve-failed" : resolveWhy);
+        }
+    }
     if (m_midProcessDirectory.empty()) {
-        return failClosed("mid-brep-process-dir-missing");
+        // 自动解析后仍无合法目录：并入 auto-resolve-failed（不再单独用 mid-brep-process-dir-missing）。
+        return failClosed("mid-brep-process-dir-auto-resolve-failed");
+    }
+
+    // 同 identity 并发互斥：写出/重载期间独占锁；抢不到则失败闭合。
+    MidBrepProcessDirLock processDirLock;
+    if (m_midProcessDirectoryAutoResolved) {
+        processDirLock = tryAcquireMidBrepProcessDirLock(m_midProcessDirectory);
+        if (!processDirLock.ok()) {
+            return failClosed("mid-brep-process-dir-auto-resolve-failed");
+        }
     }
 
     std::filesystem::path partPath = m_midProcessDirectory / "mid-part-process.brep";
@@ -784,6 +983,9 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
          << ";not-real-mesh-two-pass"
          << ";not-LOCK-ARCH-1-or-3-unconditional-close"
          << ";not-calibrated";
+    if (m_midProcessDirectoryAutoResolved) {
+        note << ";mid-brep-process-dir-auto-resolved";
+    }
     record(FlowStage::MidCompensationBrep, true, note.str());
     return true;
 }
