@@ -127,7 +127,7 @@ bool contourMatchesRectCorners(const steplens::slm::slice::SliceContour& c,
 
 steplens::slm::workflow::OpenedAabbFlowConfig
 makeCfg(const steplens::slm::ui::OpenedDocumentShapeResult& extracted, const std::filesystem::path& path,
-        const std::string& format, const std::string& checksum) {
+        const std::string& format, const std::string& checksum, const std::filesystem::path& midDir) {
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
     cfg.localBoxMm = extracted.aabb.localBoxMm;
     cfg.pose = extracted.aabb.suggestedPose;
@@ -137,6 +137,7 @@ makeCfg(const steplens::slm::ui::OpenedDocumentShapeResult& extracted, const std
     cfg.openFormat = format;
     cfg.checksum = checksum;
     cfg.rotationLimitNote = extracted.aabb.rotationLimitNote;
+    cfg.midProcessDirectory = midDir;
     return cfg;
 }
 
@@ -146,7 +147,10 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-box.step";
     const auto packDir = dir / "pack-opened-shape-box";
+    const auto midDir = dir / "mid-opened-shape-box";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     const auto bytesBefore = readBytes(original);
     const auto checksumBefore = steplens::slm::checksumFile(original);
@@ -163,11 +167,14 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::MainDataFlow flow;
-    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", *checksumBefore));
+    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", *checksumBefore, midDir));
     ASSERT_TRUE(flow.openedShapeConfigured());
     ASSERT_TRUE(flow.runMainPath());
     EXPECT_TRUE(flow.mayExport());
     ASSERT_TRUE(flow.hasCompensationSolidMm());
+    EXPECT_TRUE(flow.midBrepReloadedCompensation());
+    EXPECT_TRUE(std::filesystem::is_regular_file(midDir / "mid-part-process.brep"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(midDir / "mid-compensation-solid.brep"));
 
     const auto& slice = flow.slicePreview();
     EXPECT_TRUE(slice.hasPlacedShapeMm());
@@ -297,6 +304,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("opened_shape_source=1"), std::string::npos);
     EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
     EXPECT_NE(trace.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
     // 成功主标签：SlicePreview 成功步须含 slice-compensation-solid，不得再以切开件为主标签。
     // （rotationLimitNote / D1 拒切诚实字样可在其它步残留，不得当作成功主标签。）
@@ -305,6 +313,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
         if (r.stage == steplens::slm::workflow::FlowStage::SlicePreview && r.ok) {
             sliceOkSeen = true;
             EXPECT_NE(r.note.find("slice-compensation-solid"), std::string::npos);
+            EXPECT_NE(r.note.find("mid-brep-reloaded-compensation"), std::string::npos);
             EXPECT_EQ(r.note.find("slice-opens-part-not-compensation"), std::string::npos);
         }
     }
@@ -317,6 +326,9 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
 TEST(SlmOpenedShapeSliceMainDataFlow, IgesBoxYawZeroAlsoSlicesOpenedShape) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-box.iges";
+    const auto midDir = dir / "mid-opened-shape-iges";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxIges(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -327,11 +339,13 @@ TEST(SlmOpenedShapeSliceMainDataFlow, IgesBoxYawZeroAlsoSlicesOpenedShape) {
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::MainDataFlow flow;
-    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "iges", session->original().checksum));
+    flow.configureFromOpenedAabbMm(
+        makeCfg(*extracted, original, "iges", session->original().checksum, midDir));
     ASSERT_TRUE(flow.runMainPath());
     EXPECT_TRUE(flow.slicePreview().slicingCompensationSolid());
     EXPECT_GT(flow.slicePreview().layerCount(), 0u);
     EXPECT_NE(flow.serializeTrace().find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(flow.serializeTrace().find("mid-brep-reloaded-compensation"), std::string::npos);
     EXPECT_EQ(flow.configuredFirstPassPart().id, "opened-iges");
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -340,6 +354,9 @@ TEST(SlmOpenedShapeSliceMainDataFlow, IgesBoxYawZeroAlsoSlicesOpenedShape) {
 TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4SlicesCompensationSolidNotWorldAabb) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-yaw.step";
+    const auto midDir = dir / "mid-opened-shape-yaw";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -361,6 +378,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4SlicesCompensationSolidNotWorldA
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     const auto worldAabb = steplens::slm::layout::worldAabbFromLocalYaw(cfg.localBoxMm, pose);
     EXPECT_GT(worldAabb.sizeX(), 10.0 + 1e-6);
@@ -383,6 +401,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4SlicesCompensationSolidNotWorldA
                  pointNearAny(layer->contours.front(), worldAabb.min.x, worldAabb.max.y, 1e-3));
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -391,6 +410,9 @@ TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4SlicesCompensationSolidNotWorldA
 TEST(SlmOpenedShapeSliceMainDataFlow, CylinderCompensationSectionDistinctFromOpenedPart) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-cyl.step";
+    const auto midDir = dir / "mid-opened-shape-cyl";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeCylinderStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -399,7 +421,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CylinderCompensationSectionDistinctFromOpe
     ASSERT_TRUE(extracted.has_value());
 
     steplens::slm::workflow::MainDataFlow flow;
-    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", "cyl-test"));
+    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", "cyl-test", midDir));
     ASSERT_TRUE(flow.runMainPath());
     const auto& slice = flow.slicePreview();
     EXPECT_TRUE(slice.slicingCompensationSolid());
@@ -442,6 +464,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CylinderCompensationSectionDistinctFromOpe
         steplens::slm::layout::worldAabbFromLocalYaw(flow.configuredFirstPassPart().localBox, pose);
     EXPECT_FALSE(pointNearAny(c, world.min.x, world.min.y, 0.25));
     EXPECT_NE(flow.serializeTrace().find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(flow.serializeTrace().find("mid-brep-reloaded-compensation"), std::string::npos);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -471,6 +494,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, SyntheticFixtureStillAabbAndPasses) {
     EXPECT_EQ(flow.configuredFirstPassPart().id, "first-pass-fixture");
     const std::string trace = flow.serializeTrace();
     EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
     EXPECT_NE(trace.find("not-opened-compensation-solid-slice"), std::string::npos);
 }
 
@@ -478,7 +502,10 @@ TEST(SlmOpenedShapeSliceMainDataFlow, MissingCompensationSolidAtSliceFailsClosed
     const auto dir = tempDir();
     const auto original = dir / "opened-missing-comp.step";
     const auto packDir = dir / "pack-missing-comp";
+    const auto midDir = dir / "mid-missing-comp";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -489,7 +516,8 @@ TEST(SlmOpenedShapeSliceMainDataFlow, MissingCompensationSolidAtSliceFailsClosed
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::MainDataFlow flow;
-    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", session->original().checksum));
+    flow.configureFromOpenedAabbMm(
+        makeCfg(*extracted, original, "step", session->original().checksum, midDir));
     flow.setForceMissingCompensationSolidAtSliceForTest(true);
     EXPECT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());
@@ -509,7 +537,10 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CompensationSolidCopyFailClosedNoOpenedFal
     const auto dir = tempDir();
     const auto original = dir / "opened-copy-fail.step";
     const auto packDir = dir / "pack-copy-fail";
+    const auto midDir = dir / "mid-copy-fail";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -520,7 +551,8 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CompensationSolidCopyFailClosedNoOpenedFal
     ASSERT_TRUE(session.has_value());
 
     steplens::slm::workflow::MainDataFlow flow;
-    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", session->original().checksum));
+    flow.configureFromOpenedAabbMm(
+        makeCfg(*extracted, original, "step", session->original().checksum, midDir));
     flow.setForceCompensationSliceCopyFailForTest(true);
     EXPECT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());

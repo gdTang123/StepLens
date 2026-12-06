@@ -118,7 +118,10 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
     const auto dir = tempDir();
     const auto original = dir / "customer-min-box.step";
     const auto packDir = dir / "pack-opened-step";
+    const auto midDir = dir / "mid-opened-step";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     const auto bytesBefore = readBytes(original);
     const auto checksumBefore = steplens::slm::checksumFile(original);
@@ -143,6 +146,7 @@ TEST(SlmOpenedAabbMainDataFlow, StepOpenedPathWithLiftWritesPackAndKeepsOriginal
     cfg.openFormat = "step";
     cfg.checksum = *checksumBefore;
     cfg.rotationLimitNote = extracted->aabb.rotationLimitNote;
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -236,7 +240,10 @@ TEST(SlmOpenedAabbMainDataFlow, IgesOpenedPathWithLiftSucceeds) {
     const auto dir = tempDir();
     const auto original = dir / "customer-min-box.iges";
     const auto packDir = dir / "pack-opened-iges";
+    const auto midDir = dir / "mid-opened-iges";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxIges(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -255,6 +262,7 @@ TEST(SlmOpenedAabbMainDataFlow, IgesOpenedPathWithLiftSucceeds) {
     cfg.openFormat = "iges";
     cfg.checksum = session->original().checksum;
     cfg.rotationLimitNote = extracted->aabb.rotationLimitNote;
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));

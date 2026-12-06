@@ -75,7 +75,10 @@ TEST(SlmGateSecondPass, MidXyOverflowBlockedWhileBottomWouldFit) {
     const auto dir = tempDir();
     const auto original = dir / "wide-mid.step";
     const auto packDir = dir / "pack-mid-overflow";
+    const auto midDir = dir / "mid-wide-overflow";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     // 形体 500×20×30：完整世界 AABB 必超 425；第一遍排版盒刻意只用 20×20（近底尺度）仍在缸内。
     ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(500.0, 20.0, 30.0).Shape()));
     auto model = loadDocument(original);
@@ -93,6 +96,7 @@ TEST(SlmGateSecondPass, MidXyOverflowBlockedWhileBottomWouldFit) {
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -116,6 +120,9 @@ TEST(SlmGateSecondPass, MidXyOverflowBlockedWhileBottomWouldFit) {
 TEST(SlmGateSecondPass, ZTopFullBlocksExport) {
     const auto dir = tempDir();
     const auto original = dir / "box-z.step";
+    const auto midDir = dir / "mid-box-z";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     // 真实几何：抬升后完整世界 AABB 的 max.z>420；第一遍故意只用矮盒过闸。
     // 不靠 setSecondPassEnvelopeOverflowForTest 注入。
     ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 10.0, 430.0).Shape()));
@@ -134,6 +141,7 @@ TEST(SlmGateSecondPass, ZTopFullBlocksExport) {
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -149,7 +157,10 @@ TEST(SlmGateSecondPass, LocalBoxFailClosedNoFirstPassFallback) {
     const auto dir = tempDir();
     const auto original = dir / "box-localfail.step";
     const auto packDir = dir / "pack-localfail";
+    const auto midDir = dir / "mid-localfail";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 20.0, 30.0).Shape()));
     const auto bytesBefore = readBytes(original);
     auto model = loadDocument(original);
@@ -165,6 +176,7 @@ TEST(SlmGateSecondPass, LocalBoxFailClosedNoFirstPassFallback) {
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -187,7 +199,10 @@ TEST(SlmGateSecondPass, OpenedSuccessKeepsCompensationSolidMarkers) {
     const auto dir = tempDir();
     const auto original = dir / "box-ok.step";
     const auto packDir = dir / "pack-ok";
+    const auto midDir = dir / "mid-box-ok";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 20.0, 30.0).Shape()));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -205,6 +220,7 @@ TEST(SlmGateSecondPass, OpenedSuccessKeepsCompensationSolidMarkers) {
     cfg.sourcePath = original;
     cfg.openFormat = "step";
     cfg.checksum = session->original().checksum;
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -220,11 +236,13 @@ TEST(SlmGateSecondPass, OpenedSuccessKeepsCompensationSolidMarkers) {
     EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos);
     EXPECT_NE(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
     bool sliceOkSeen = false;
     for (const auto& r : flow.records()) {
         if (r.stage == steplens::slm::workflow::FlowStage::SlicePreview && r.ok) {
             sliceOkSeen = true;
             EXPECT_NE(r.note.find("slice-compensation-solid"), std::string::npos);
+            EXPECT_NE(r.note.find("mid-brep-reloaded-compensation"), std::string::npos);
             EXPECT_EQ(r.note.find("slice-opens-part-not-compensation"), std::string::npos);
         }
     }
@@ -243,6 +261,7 @@ TEST(SlmGateSecondPass, SyntheticPathHasNoOpenedGateSuccessMark) {
     EXPECT_EQ(trace.find("compensation-solid-contact"), std::string::npos);
     EXPECT_EQ(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
 }
 
@@ -250,7 +269,10 @@ TEST(SlmGateSecondPass, ProgrammaticAdjustThenExportAfterInterference) {
     const auto dir = tempDir();
     const auto original = dir / "box-adj.step";
     const auto packDir = dir / "pack-adj";
+    const auto midDir = dir / "mid-box-adj";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeShapeStep(original, BRepPrimAPI_MakeBox(10.0, 20.0, 30.0).Shape()));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -268,6 +290,7 @@ TEST(SlmGateSecondPass, ProgrammaticAdjustThenExportAfterInterference) {
     cfg.sourcePath = original;
     cfg.openFormat = "step";
     cfg.checksum = session->original().checksum;
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
