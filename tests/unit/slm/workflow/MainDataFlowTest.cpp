@@ -354,17 +354,28 @@ TEST(SlmMainDataFlow, SecondPassEditableAdjustRecoversWithoutFullAutoRegen) {
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureDefaultSyntheticFixture();
-    flow.setSecondPassEnvelopeOverflowForTest(true);
+    flow.setSecondPassInterferenceForTest(true);
     ASSERT_FALSE(flow.runMainPath());
     EXPECT_FALSE(flow.mayExport());
 
-    // 可编程可编辑调整（非全自动重生成、非 GUI）后继续。
+    // 仅清测试注入不得算已调整。
+    EXPECT_FALSE(flow.applySecondPassEditableAdjust());
+    EXPECT_FALSE(flow.mayExport());
+
+    // 经 SupportPlan API 缩短穿入支撑后重校（非全自动重生成、非 GUI）。
+    ASSERT_GE(flow.secondPassSupportPlan().supportCount(), 1u);
+    const std::string id = flow.secondPassSupportPlan().supports().front().id;
+    const auto pose = flow.secondPassSupportPlan().supports().front().pose;
+    ASSERT_TRUE(
+        flow.secondPassSetGeometry(id, steplens::slm::layout::makeBoxFromOrigin(4.0, 4.0, 5.0), pose));
     ASSERT_TRUE(flow.applySecondPassEditableAdjust());
     ASSERT_TRUE(flow.continueAfterSecondPassOk());
     EXPECT_TRUE(flow.mayExport());
     EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondEditableAdjust, true));
     const std::string text = flow.serializeTrace();
     EXPECT_NE(text.find("not-full-auto-regen"), std::string::npos);
+    EXPECT_NE(text.find("editable-adjust-available"), std::string::npos);
+    EXPECT_NE(text.find("support-plan-api-edit"), std::string::npos);
 
     EXPECT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
     EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "part-compensated.stl"));

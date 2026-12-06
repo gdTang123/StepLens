@@ -125,7 +125,8 @@ std::size_t SupportPlan::generateFromPlacedShape() {
         return 0;
     }
 
-    // 规则棱柱：局部足迹 40%（相对零件局部盒，不是世界 AABB），偏航跟随零件。
+    // 规则棱柱：局部足迹 40%（相对夹具 localBox；opened 第二遍由 workflow 传入近底缩盒，
+    // 包络/干涉另用完整实体盒，解耦方案 S 与包络闸）。
     const double sectionX = std::max(1.0, 0.4 * m_part->localBox.sizeX());
     const double sectionY = std::max(1.0, 0.4 * m_part->localBox.sizeY());
     const double height = zmin;

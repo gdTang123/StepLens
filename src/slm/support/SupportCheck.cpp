@@ -10,6 +10,7 @@
 #include <BRepClass_FaceClassifier.hxx>
 #include <Bnd_Box.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
+#include <TopAbs.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS.hxx>
@@ -158,6 +159,33 @@ bool supportTopCornersInsideFootprint(const SupportDefinition& support, const To
     return true;
 }
 
+// 附着带以上：支撑中心 XY 在 z=zmin+0.5+ε 若 SolidClassifier 为 IN，且支撑顶高于附着带 → 明显穿入。
+// 合法底面附着（顶贴 zmin、体在带下）不采样到带上内部，不得误杀。
+bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support, const TopoDS_Shape& solid,
+                                               double footprintZmin) {
+    const layout::WorldAabbMm world = worldAabbOf(support);
+    if (!(world.max.z > footprintZmin + kAttachmentBandMm + 1e-9)) {
+        return false;
+    }
+    const double zProbe = footprintZmin + kAttachmentBandMm + 1.0e-3;
+    if (zProbe > world.max.z + 1e-9) {
+        return false;
+    }
+    const double cx = 0.5 * (world.min.x + world.max.x);
+    const double cy = 0.5 * (world.min.y + world.max.y);
+    TopoDS_Shape classifyShape = solid;
+    if (classifyShape.ShapeType() != TopAbs_SOLID) {
+        TopExp_Explorer solidIt(classifyShape, TopAbs_SOLID);
+        if (!solidIt.More()) {
+            return false;
+        }
+        classifyShape = solidIt.Current();
+    }
+    BRepClass3d_SolidClassifier classifier(classifyShape);
+    classifier.Perform(gp_Pnt(cx, cy, zProbe), 1.0e-6);
+    return classifier.State() == TopAbs_IN;
+}
+
 } // namespace
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
@@ -232,14 +260,24 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return failEnvelope(EnvelopeVerdict::RejectZTopFull, "支撑世界包围盒顶满 Z=420 mm");
         }
 
+        // opened：分类器 IN 须在「顶须贴 zmin」之前；否则 max.z>zmin+0.5 与贴顶前置互斥，枝不可达。
+        // 合法底面附着（顶在附着带内）不进入该采样，不得误杀。
+        if (hasFootprint &&
+            supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
+            result.status = SupportCheckStatus::InterferenceFailed;
+            result.message = "支撑在附着带以上进入已摆放形体内部;second-pass-obvious-interference;"
+                             "classifier-in-above-attachment-band";
+            return result;
+        }
+
         if (clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
-            result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）";
+            result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";
             return result;
         }
 
         if (hasFootprint) {
-            // 顶面附着带：支撑顶须贴近形体 zmin。
+            // 顶面附着带：未穿入内部时，支撑顶仍须贴近形体 zmin（方案 S 面接触）。
             if (std::abs(world.max.z - footprintZmin) > kAttachmentBandMm + 1e-6) {
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
@@ -258,6 +296,25 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         result.status = SupportCheckStatus::EmptyActiveSet;
         result.message = "无未抑制的支撑可导出";
         return result;
+    }
+
+    // 未抑制支撑两两世界 AABB 交叉（第一期纳入）。
+    std::vector<layout::WorldAabbMm> activeWorlds;
+    activeWorlds.reserve(supports.size());
+    for (const SupportDefinition& support : supports) {
+        if (support.suppressed) {
+            continue;
+        }
+        activeWorlds.push_back(worldAabbOf(support));
+    }
+    for (std::size_t i = 0; i < activeWorlds.size(); ++i) {
+        for (std::size_t j = i + 1; j < activeWorlds.size(); ++j) {
+            if (layout::aabbsCollide(activeWorlds[i], activeWorlds[j])) {
+                result.status = SupportCheckStatus::InterferenceFailed;
+                result.message = "未抑制支撑世界包围盒交叉;second-pass-obvious-interference";
+                return result;
+            }
+        }
     }
 
     result.status = SupportCheckStatus::Pass;
