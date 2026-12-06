@@ -9,6 +9,7 @@
 #include "slm/deform/DeformPrediction.h"
 #include "slm/deform/DeformTypes.h"
 #include "slm/layout/LayoutTypes.h"
+#include "slm/slice/SlicePreview.h"
 #include "slm/ui/OpenedDocumentShape.h"
 #include "slm/workflow/MainDataFlow.h"
 
@@ -141,7 +142,7 @@ makeCfg(const steplens::slm::ui::OpenedDocumentShapeResult& extracted, const std
 
 } // namespace
 
-TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesOpenedPartNotCompensationAabb) {
+TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOpenedPart) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-box.step";
     const auto packDir = dir / "pack-opened-shape-box";
@@ -166,17 +167,77 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesOpenedPartNotCompensat
     ASSERT_TRUE(flow.openedShapeConfigured());
     ASSERT_TRUE(flow.runMainPath());
     EXPECT_TRUE(flow.mayExport());
+    ASSERT_TRUE(flow.hasCompensationSolidMm());
 
     const auto& slice = flow.slicePreview();
     EXPECT_TRUE(slice.hasPlacedShapeMm());
-    EXPECT_EQ(slice.layerCount(), 500u);
+    EXPECT_TRUE(slice.slicingCompensationSolid());
     EXPECT_DOUBLE_EQ(slice.layerThicknessMm(), steplens::slm::ProcessWindowRecord::layerThicknessMm());
 
     const auto first = flow.configuredFirstPassPart();
-    const auto* mid = slice.layerAt(200);
+
+    // 对照：同一夹具下打开件截面 vs 补偿 Solid 截面；非零释放场须可区分。
+    steplens::slm::slice::SlicePreview openedOnly;
+    openedOnly.setPlacedShapeMm(extracted->placedShapeMm);
+    openedOnly.rebuildLayers();
+    EXPECT_EQ(openedOnly.layerCount(), 500u);
+
+    steplens::slm::slice::SlicePreview compOnly;
+    compOnly.setPlacedShapeMm(flow.compensationSolidMm());
+    compOnly.markSlicingCompensationSolid(true);
+    compOnly.rebuildLayers();
+    ASSERT_GT(compOnly.layerCount(), 0u);
+    EXPECT_EQ(slice.layerCount(), compOnly.layerCount());
+
+    const std::size_t midIdx = std::min<std::size_t>(200, slice.layerCount() / 2);
+    const auto* mid = slice.layerAt(midIdx);
     ASSERT_NE(mid, nullptr);
     ASSERT_FALSE(mid->contours.empty());
-    EXPECT_TRUE(contourMatchesRectCorners(mid->contours.front(), first.localBox, first.pose, 1e-3));
+    const auto* openedMid = openedOnly.layerAt(std::min(midIdx, openedOnly.layerCount() - 1));
+    ASSERT_NE(openedMid, nullptr);
+    ASSERT_FALSE(openedMid->contours.empty());
+    EXPECT_TRUE(contourMatchesRectCorners(openedMid->contours.front(), first.localBox, first.pose, 1e-3));
+    const auto* compMid = compOnly.layerAt(midIdx);
+    ASSERT_NE(compMid, nullptr);
+    ASSERT_FALSE(compMid->contours.empty());
+
+    const auto& flowPts = mid->contours.front().points;
+    const auto& openedPts = openedMid->contours.front().points;
+    const auto& compPts = compMid->contours.front().points;
+    ASSERT_FALSE(flowPts.empty());
+    ASSERT_FALSE(openedPts.empty());
+    ASSERT_FALSE(compPts.empty());
+    auto sampleMinX = [](const steplens::slm::slice::SliceContour& c) {
+        double m = c.points.front().x;
+        for (const auto& p : c.points) {
+            m = std::min(m, p.x);
+        }
+        return m;
+    };
+    auto sampleAreaProxy = [](const steplens::slm::slice::SliceContour& c) {
+        double minX = c.points.front().x;
+        double maxX = minX;
+        double minY = c.points.front().y;
+        double maxY = minY;
+        for (const auto& p : c.points) {
+            minX = std::min(minX, p.x);
+            maxX = std::max(maxX, p.x);
+            minY = std::min(minY, p.y);
+            maxY = std::max(maxY, p.y);
+        }
+        return (maxX - minX) * (maxY - minY);
+    };
+    const double openedMinX = sampleMinX(openedMid->contours.front());
+    const double compMinX = sampleMinX(compMid->contours.front());
+    const double flowMinX = sampleMinX(mid->contours.front());
+    const double openedArea = sampleAreaProxy(openedMid->contours.front());
+    const double compArea = sampleAreaProxy(compMid->contours.front());
+    const bool distinguishable = std::abs(openedMinX - compMinX) > 1e-4 ||
+                                 std::abs(openedArea - compArea) > 1e-3 || openedPts.size() != compPts.size();
+    EXPECT_TRUE(distinguishable);
+    // 工作流切片须跟补偿 Solid，不得跟打开件矩形四角。
+    EXPECT_NEAR(flowMinX, compMinX, 1e-3);
+    EXPECT_FALSE(contourMatchesRectCorners(mid->contours.front(), first.localBox, first.pose, 1e-3));
 
     // 第二遍补偿世界 AABB 矩形不得当作通过条件。
     steplens::slm::deform::DeformPrediction pred;
@@ -209,7 +270,6 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesOpenedPartNotCompensat
         pointNearAny(mid->contours.front(), compWorld.max.x, compWorld.max.y, 1e-3) &&
         pointNearAny(mid->contours.front(), compWorld.min.x, compWorld.max.y, 1e-3) &&
         !(std::abs(compWorld.sizeX() - 10.0) <= 1e-3 && std::abs(compWorld.sizeY() - 20.0) <= 1e-3);
-    // 若补偿 AABB 与 10×20 明显不同，则截面四角不得同时等于补偿 AABB 四角。
     if (std::abs(compWorld.sizeX() - 10.0) > 0.5 || std::abs(compWorld.sizeY() - 20.0) > 0.5) {
         EXPECT_FALSE(matchesCompAabbCorners);
     }
@@ -217,6 +277,10 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesOpenedPartNotCompensat
     EXPECT_EQ(flow.saveTaskPackDirectory(*session, original).reason,
               steplens::slm::SaveRejectReason::TargetIsOriginalPath);
     ASSERT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "part-compensated.stl"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "compensation.stl"));
+    EXPECT_NE((packDir / "part-compensated.stl").lexically_normal(),
+              (packDir / "compensation.stl").lexically_normal());
     EXPECT_TRUE(std::filesystem::is_regular_file(packDir / "slice-preview-opened-brep.txt"));
     {
         std::ifstream in(packDir / "slice-preview-opened-brep.txt");
@@ -224,14 +288,27 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesOpenedPartNotCompensat
         EXPECT_NE(text.find("not-machine-ready-slice"), std::string::npos);
         EXPECT_NE(text.find("not-real-mesh-two-pass"), std::string::npos);
         EXPECT_NE(text.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
-        EXPECT_NE(text.find("opened-brep-horizontal-section"), std::string::npos);
+        EXPECT_NE(text.find("slice-compensation-solid"), std::string::npos);
+        EXPECT_EQ(text.find("slice-opens-part-not-compensation"), std::string::npos);
     }
     EXPECT_TRUE(session->originalUnchanged());
     EXPECT_EQ(readBytes(original), bytesBefore);
 
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("opened_shape_source=1"), std::string::npos);
+    EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
     EXPECT_NE(trace.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    // 成功主标签：SlicePreview 成功步须含 slice-compensation-solid，不得再以切开件为主标签。
+    // （rotationLimitNote / D1 拒切诚实字样可在其它步残留，不得当作成功主标签。）
+    bool sliceOkSeen = false;
+    for (const auto& r : flow.records()) {
+        if (r.stage == steplens::slm::workflow::FlowStage::SlicePreview && r.ok) {
+            sliceOkSeen = true;
+            EXPECT_NE(r.note.find("slice-compensation-solid"), std::string::npos);
+            EXPECT_EQ(r.note.find("slice-opens-part-not-compensation"), std::string::npos);
+        }
+    }
+    EXPECT_TRUE(sliceOkSeen);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -252,13 +329,15 @@ TEST(SlmOpenedShapeSliceMainDataFlow, IgesBoxYawZeroAlsoSlicesOpenedShape) {
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "iges", session->original().checksum));
     ASSERT_TRUE(flow.runMainPath());
-    EXPECT_EQ(flow.slicePreview().layerCount(), 500u);
+    EXPECT_TRUE(flow.slicePreview().slicingCompensationSolid());
+    EXPECT_GT(flow.slicePreview().layerCount(), 0u);
+    EXPECT_NE(flow.serializeTrace().find("slice-compensation-solid"), std::string::npos);
     EXPECT_EQ(flow.configuredFirstPassPart().id, "opened-iges");
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }
 
-TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4RotatedRectNotWorldAabb) {
+TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4SlicesCompensationSolidNotWorldAabb) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-yaw.step";
     ASSERT_TRUE(writeBoxStep(original));
@@ -292,20 +371,24 @@ TEST(SlmOpenedShapeSliceMainDataFlow, YawPiOver4RotatedRectNotWorldAabb) {
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
     ASSERT_TRUE(flow.runMainPath()) << flow.serializeTrace();
+    EXPECT_TRUE(flow.slicePreview().slicingCompensationSolid());
     const auto* layer = flow.slicePreview().layerAt(50);
     ASSERT_NE(layer, nullptr);
     ASSERT_FALSE(layer->contours.empty());
-    EXPECT_TRUE(contourMatchesRectCorners(layer->contours.front(), extracted->aabb.localBoxMm, pose, 1e-3));
+    // 不得再以打开件旋转矩形四角为成功条件；也不得等于世界 AABB 四角。
+    EXPECT_FALSE(contourMatchesRectCorners(layer->contours.front(), extracted->aabb.localBoxMm, pose, 1e-3));
     EXPECT_FALSE(pointNearAny(layer->contours.front(), worldAabb.min.x, worldAabb.min.y, 1e-3) &&
                  pointNearAny(layer->contours.front(), worldAabb.max.x, worldAabb.min.y, 1e-3) &&
                  pointNearAny(layer->contours.front(), worldAabb.max.x, worldAabb.max.y, 1e-3) &&
                  pointNearAny(layer->contours.front(), worldAabb.min.x, worldAabb.max.y, 1e-3));
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }
 
-TEST(SlmOpenedShapeSliceMainDataFlow, CylinderSectionIsNotAabbRectangle) {
+TEST(SlmOpenedShapeSliceMainDataFlow, CylinderCompensationSectionDistinctFromOpenedPart) {
     const auto dir = tempDir();
     const auto original = dir / "opened-shape-cyl.step";
     ASSERT_TRUE(writeCylinderStep(original));
@@ -319,6 +402,7 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CylinderSectionIsNotAabbRectangle) {
     flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", "cyl-test"));
     ASSERT_TRUE(flow.runMainPath());
     const auto& slice = flow.slicePreview();
+    EXPECT_TRUE(slice.slicingCompensationSolid());
     const auto* layer = slice.layerAt(120);
     ASSERT_NE(layer, nullptr);
     ASSERT_FALSE(layer->contours.empty());
@@ -326,18 +410,38 @@ TEST(SlmOpenedShapeSliceMainDataFlow, CylinderSectionIsNotAabbRectangle) {
     const auto pose = flow.configuredFirstPassPart().pose;
     const double cx = pose.translation.x;
     const double cy = pose.translation.y;
-    double rMin = 1e9;
-    double rMax = 0.0;
+
+    steplens::slm::slice::SlicePreview openedOnly;
+    openedOnly.setPlacedShapeMm(extracted->placedShapeMm);
+    openedOnly.rebuildLayers();
+    const auto* openedLayer = openedOnly.layerAt(120);
+    ASSERT_NE(openedLayer, nullptr);
+    ASSERT_FALSE(openedLayer->contours.empty());
+    const auto& oc = openedLayer->contours.front();
+    double openedRMin = 1e9;
+    double openedRMax = 0.0;
+    for (const auto& p : oc.points) {
+        const double r = std::hypot(p.x - cx, p.y - cy);
+        openedRMin = std::min(openedRMin, r);
+        openedRMax = std::max(openedRMax, r);
+    }
+    EXPECT_NEAR(openedRMin, 5.0, 0.2);
+    EXPECT_NEAR(openedRMax, 5.0, 0.2);
+
+    double flowRMin = 1e9;
+    double flowRMax = 0.0;
     for (const auto& p : c.points) {
         const double r = std::hypot(p.x - cx, p.y - cy);
-        rMin = std::min(rMin, r);
-        rMax = std::max(rMax, r);
+        flowRMin = std::min(flowRMin, r);
+        flowRMax = std::max(flowRMax, r);
     }
-    EXPECT_NEAR(rMin, 5.0, 0.2);
-    EXPECT_NEAR(rMax, 5.0, 0.2);
+    // 补偿截面与打开件圆轮廓至少一处可区分（半径包络或采样点数）。
+    EXPECT_TRUE(std::abs(flowRMin - openedRMin) > 1e-3 || std::abs(flowRMax - openedRMax) > 1e-3 ||
+                c.points.size() != oc.points.size());
     const auto world =
         steplens::slm::layout::worldAabbFromLocalYaw(flow.configuredFirstPassPart().localBox, pose);
     EXPECT_FALSE(pointNearAny(c, world.min.x, world.min.y, 0.25));
+    EXPECT_NE(flow.serializeTrace().find("slice-compensation-solid"), std::string::npos);
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -363,7 +467,72 @@ TEST(SlmOpenedShapeSliceMainDataFlow, SyntheticFixtureStillAabbAndPasses) {
     EXPECT_FALSE(flow.openedShapeConfigured());
     ASSERT_TRUE(flow.runMainPath());
     EXPECT_FALSE(flow.slicePreview().hasPlacedShapeMm());
+    EXPECT_FALSE(flow.slicePreview().slicingCompensationSolid());
     EXPECT_EQ(flow.configuredFirstPassPart().id, "first-pass-fixture");
+    const std::string trace = flow.serializeTrace();
+    EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(trace.find("not-opened-compensation-solid-slice"), std::string::npos);
+}
+
+TEST(SlmOpenedShapeSliceMainDataFlow, MissingCompensationSolidAtSliceFailsClosed) {
+    const auto dir = tempDir();
+    const auto original = dir / "opened-missing-comp.step";
+    const auto packDir = dir / "pack-missing-comp";
+    std::filesystem::remove_all(packDir);
+    ASSERT_TRUE(writeBoxStep(original));
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
+        *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
+    ASSERT_TRUE(extracted.has_value());
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", session->original().checksum));
+    flow.setForceMissingCompensationSolidAtSliceForTest(true);
+    EXPECT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+    EXPECT_FALSE(flow.hasStage(steplens::slm::workflow::FlowStage::TaskPackReady, true));
+    EXPECT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason,
+              steplens::slm::SaveRejectReason::IoFailure);
+    EXPECT_FALSE(std::filesystem::exists(packDir / "part-compensated.stl"));
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("compensation-solid-missing-at-slice"), std::string::npos);
+    EXPECT_NE(trace.find("not-opened-part-slice-fallback"), std::string::npos);
+    EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
+TEST(SlmOpenedShapeSliceMainDataFlow, CompensationSolidCopyFailClosedNoOpenedFallback) {
+    const auto dir = tempDir();
+    const auto original = dir / "opened-copy-fail.step";
+    const auto packDir = dir / "pack-copy-fail";
+    std::filesystem::remove_all(packDir);
+    ASSERT_TRUE(writeBoxStep(original));
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    const auto extracted = steplens::slm::ui::extractOpenedDocumentShapeMm(
+        *model, std::nullopt, original, "step", steplens::slm::ui::kDefaultOpenedLiftZMm);
+    ASSERT_TRUE(extracted.has_value());
+    auto session = steplens::slm::TaskSession::openOriginal(original, "step");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(makeCfg(*extracted, original, "step", session->original().checksum));
+    flow.setForceCompensationSliceCopyFailForTest(true);
+    EXPECT_FALSE(flow.runMainPath());
+    EXPECT_FALSE(flow.mayExport());
+    EXPECT_EQ(flow.saveTaskPackDirectory(*session, packDir).reason,
+              steplens::slm::SaveRejectReason::IoFailure);
+    EXPECT_FALSE(std::filesystem::exists(packDir / "support.stl"));
+    const std::string trace = flow.serializeTrace();
+    EXPECT_NE(trace.find("compensation-solid-slice-copy-failed"), std::string::npos);
+    EXPECT_NE(trace.find("not-opened-part-slice-fallback"), std::string::npos);
+    EXPECT_EQ(trace.find("slice-compensation-solid"), std::string::npos);
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }
 
 // opened 无形体：FirstSupport 禁止静默 AABB 支撑；D1 切片闭门仍保留在 runSliceAndPack。

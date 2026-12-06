@@ -90,6 +90,39 @@ TEST(SlmTaskPack, SamePoseStillWritesSeparateFiles) {
     }
 }
 
+TEST(SlmTaskPack, RigidPoseOnlyDiffStillTwoRoleFilesNotSingleDualRole) {
+    // 第 3 项薄验收：仅刚体位姿差仍须路径不同的 part-compensated.stl 与 compensation.stl。
+    // 禁止单 STL 双角色；不宣称第 3 项已闭合。
+    const auto dir = tempDir() / "rigid-pose-only";
+    std::filesystem::remove_all(dir);
+    auto session = openTempOriginal(tempDir(), "PACK-RIGID-POSE-ONLY");
+    ASSERT_TRUE(session.has_value());
+
+    steplens::slm::export_::TaskPack pack;
+    // 同外形 10×10×10，仅平移差（刚体位姿差）；支撑贴合零件底面。
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 5.0, 20.0, 20.0, 15.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Support, box(10.0, 10.0, 0.0, 20.0, 20.0, 5.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                    box(40.0, 10.0, 5.0, 50.0, 20.0, 15.0));
+    ASSERT_TRUE(pack.check().mayExport());
+    ASSERT_EQ(pack.saveCheckedPackDirectory(*session, dir).reason, steplens::slm::SaveRejectReason::Ok);
+
+    const auto partPath = (dir / "part-compensated.stl").lexically_normal();
+    const auto compPath = (dir / "compensation.stl").lexically_normal();
+    EXPECT_TRUE(std::filesystem::is_regular_file(partPath));
+    EXPECT_TRUE(std::filesystem::is_regular_file(compPath));
+    EXPECT_NE(partPath, compPath);
+    EXPECT_NE(partPath.filename(), compPath.filename());
+    {
+        std::ifstream in(dir / "task-manifest.txt");
+        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_NE(body.find("role_files_separate=always;even-if-same-pose"), std::string::npos);
+        EXPECT_NE(body.find("part-compensated.stl"), std::string::npos);
+        EXPECT_NE(body.find("compensation.stl"), std::string::npos);
+    }
+}
+
 TEST(SlmTaskPack, ManifestContainsRequiredFields) {
     steplens::slm::export_::TaskPack pack;
     fillLegalSeparatedRoles(pack);
