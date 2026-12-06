@@ -2,6 +2,7 @@
 #include "core/ProgressSink.h"
 #include "io/ILoader.h"
 #include "model/DocumentModel.h"
+#include "model/DocumentRelease.h"
 #include "ui/AssemblyTreeFilterProxy.h"
 #include "ui/AssemblyTreeModel.h"
 
@@ -15,6 +16,7 @@
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 
+#include <chrono>
 #include <gtest/gtest.h>
 
 namespace {
@@ -61,6 +63,14 @@ int visibleRows(const QAbstractItemModel& model, const QModelIndex& parent = {})
     return model.rowCount(parent);
 }
 
+// 测例体很快结束，但 DocumentModel 后台 Close 若拖到进程退出，CTest 会按默认
+// 1500s 报 Timeout（主 CI #191：gtest OK 4ms，进程仍挂死）。显式交还并等待释放。
+void releaseTreeDocument(ui::AssemblyTreeModel& source, ui::AssemblyTreeFilterProxy& proxy) {
+    proxy.setSourceModel(nullptr);
+    source.setDocument({});
+    EXPECT_TRUE(model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
 } // namespace
 
 TEST(AssemblyTreeFilterProxy, ChineseParentChildGrandchildHitKeepsAncestors) {
@@ -89,6 +99,7 @@ TEST(AssemblyTreeFilterProxy, ChineseParentChildGrandchildHitKeepsAncestors) {
     const QModelIndex proxyLeaf = proxy.mapFromSource(sourceLeaf);
     ASSERT_TRUE(proxyLeaf.isValid());
     EXPECT_EQ(proxy.mapToSource(proxyLeaf), sourceLeaf);
+    releaseTreeDocument(source, proxy);
 }
 
 TEST(AssemblyTreeFilterProxy, EnglishMissAndClearRestoresFullTree) {
@@ -111,6 +122,7 @@ TEST(AssemblyTreeFilterProxy, EnglishMissAndClearRestoresFullTree) {
     ASSERT_TRUE(root.isValid());
     EXPECT_EQ(proxy.data(root).toString(), QStringLiteral("RootAsm"));
     EXPECT_GE(visibleRows(proxy, root), 1);
+    releaseTreeDocument(source, proxy);
 }
 
 TEST(AssemblyTreeFilterProxy, VisibilityUsesSourceIndex) {
@@ -134,4 +146,6 @@ TEST(AssemblyTreeFilterProxy, VisibilityUsesSourceIndex) {
     ASSERT_TRUE(source.setData(sourceLeaf, Qt::Unchecked, Qt::CheckStateRole));
     EXPECT_EQ(source.data(sourceLeaf, Qt::CheckStateRole).toInt(), Qt::Unchecked);
     EXPECT_FALSE(spy.isEmpty());
+    spy.clear();
+    releaseTreeDocument(source, proxy);
 }
