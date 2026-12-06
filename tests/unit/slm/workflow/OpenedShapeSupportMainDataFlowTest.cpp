@@ -146,7 +146,10 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     const auto dir = tempDir();
     const auto original = dir / "sup-box.step";
     const auto packDir = dir / "pack-sup-box";
+    const auto midDir = dir / "mid-sup-box";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     const auto bytesBefore = readBytes(original);
     const auto checksumBefore = steplens::slm::checksumFile(original);
@@ -166,6 +169,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     cfg.sourcePath = original;
     cfg.openFormat = "step";
     cfg.checksum = *checksumBefore;
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -209,6 +213,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
 TEST(SlmOpenedShapeSupportMainDataFlow, YawPiOver4InsideRotatedRectNotOldAabbPrism) {
     const auto dir = tempDir();
     const auto original = dir / "sup-yaw.step";
+    const auto midDir = dir / "mid-sup-yaw";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeBoxStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -241,6 +248,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawPiOver4InsideRotatedRectNotOldAabbPri
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -275,7 +283,10 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
     const auto dir = tempDir();
     const auto original = dir / "sup-cyl.step";
     const auto packDir = dir / "pack-sup-cyl";
+    const auto midDir = dir / "mid-sup-cyl";
     std::filesystem::remove_all(packDir);
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
     ASSERT_TRUE(writeCylinderStep(original));
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -290,6 +301,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
@@ -450,6 +462,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
     // 变形：合成不得冒充 shape-aware-layer-static / surface-inverse-solid。
     EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
     EXPECT_EQ(trace.find("surface-inverse-solid"), std::string::npos);
+    EXPECT_EQ(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
     EXPECT_NE(trace.find("solver-cantilever-rect-along-x"), std::string::npos);
     EXPECT_NE(trace.find("compensation-centerline-loft"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());

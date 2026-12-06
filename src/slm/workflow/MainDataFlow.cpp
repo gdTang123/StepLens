@@ -16,11 +16,14 @@
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <Poly_Triangulation.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
+#include <TopTools_FormatVersion.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shell.hxx>
@@ -33,7 +36,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <sstream>
+#include <system_error>
 #include <vector>
 
 namespace steplens::slm::workflow {
@@ -59,8 +64,87 @@ const char* stageName(FlowStage stage) {
         return "slice-preview";
     case FlowStage::TaskPackReady:
         return "task-pack-ready";
+    case FlowStage::MidCompensationBrep:
+        return "mid-compensation-brep-process-not-machine-ready";
     }
     return "unknown";
+}
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+    const std::u8string utf8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+}
+
+bool sameFilesystemPath(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto ra = std::filesystem::weakly_canonical(a, ec);
+    if (ec) {
+        return a.lexically_normal() == b.lexically_normal();
+    }
+    const auto rb = std::filesystem::weakly_canonical(b, ec);
+    if (ec) {
+        return ra.lexically_normal() == b.lexically_normal();
+    }
+    return ra == rb;
+}
+
+bool shapeIsSolid(const TopoDS_Shape& shape) {
+    if (shape.IsNull()) {
+        return false;
+    }
+    if (shape.ShapeType() == TopAbs_SOLID) {
+        return true;
+    }
+    TopExp_Explorer solidIt(shape, TopAbs_SOLID);
+    return solidIt.More();
+}
+
+bool writeShapeAsBrepFile(const TopoDS_Shape& shape, const std::filesystem::path& path) {
+    if (shape.IsNull() || path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    // 过程中间 BREP：几何往返，不带三角化（默认 Write 会带 triangulation，易扰动后续 AABB）。
+    BRepBuilderAPI_Copy copier(shape);
+    TopoDS_Shape toWrite = copier.Shape();
+    if (toWrite.IsNull()) {
+        return false;
+    }
+    BRepTools::Clean(toWrite);
+    const std::string utf8 = pathToUtf8(path);
+    return BRepTools::Write(toWrite, utf8.c_str(), Standard_False, Standard_False,
+                            TopTools_FormatVersion_CURRENT);
+}
+
+bool readShapeFromBrepFile(const std::filesystem::path& path, TopoDS_Shape& out) {
+    out.Nullify();
+    if (path.empty() || !std::filesystem::is_regular_file(path)) {
+        return false;
+    }
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz == 0) {
+        return false;
+    }
+    BRep_Builder builder;
+    TopoDS_Shape loaded;
+    const std::string utf8 = pathToUtf8(path);
+    if (!BRepTools::Read(loaded, utf8.c_str(), builder) || loaded.IsNull()) {
+        return false;
+    }
+    BRepTools::Clean(loaded);
+    out = loaded;
+    return true;
 }
 
 // 将局部系实体先拷贝再施加 RigidPoseMm（不与调用方共享 TShape）。
@@ -293,12 +377,21 @@ void MainDataFlow::reset() {
     m_forceSliceEmpty = false;
     m_forceCompensationSliceCopyFail = false;
     m_forceMissingCompensationAtSlice = false;
+    m_forceMidBrepWriteFail = false;
+    m_forceMidBrepReloadFail = false;
+    m_forceMidBrepReloadNonSolid = false;
+    m_forceMidBrepCorruptBeforeReload = false;
+    m_forceMidBrepSameRolePaths = false;
+    m_forceMidBrepWriteOriginalPath = false;
     m_slicedCompensationSolid = false;
     m_secondPassLocalBoxFailed = false;
     m_secondPassProgrammaticEdit = false;
     m_secondPassLocalBoxFailNote.clear();
     m_placedShapeMm.Nullify();
     m_compensationSolidMm.Nullify();
+    m_compensationSolidMemoryCopyMm.Nullify();
+    m_midBrepReloaded = false;
+    m_midProcessDirectory.clear();
 }
 
 void MainDataFlow::configureDefaultSyntheticFixture() {
@@ -308,9 +401,12 @@ void MainDataFlow::configureDefaultSyntheticFixture() {
     m_pose.yawRadians = 0.0;
     m_placedShapeMm.Nullify();
     m_compensationSolidMm.Nullify();
+    m_compensationSolidMemoryCopyMm.Nullify();
+    m_midBrepReloaded = false;
     m_compensationSolidContact = false;
     m_partId = "first-pass-fixture";
     m_sourcePath.clear();
+    m_midProcessDirectory.clear();
     m_sourceFormat.clear();
     m_sourceChecksum.clear();
     m_rotationLimitNote.clear();
@@ -326,12 +422,15 @@ void MainDataFlow::configureFromOpenedAabbMm(OpenedAabbFlowConfig config) {
     m_pose = config.pose;
     m_placedShapeMm = std::move(config.placedShapeMm);
     m_compensationSolidMm.Nullify();
+    m_compensationSolidMemoryCopyMm.Nullify();
+    m_midBrepReloaded = false;
     m_compensationSolidContact = false;
     m_partId = config.partId.empty() ? std::string("opened-step") : std::move(config.partId);
     if (m_partId == "first-pass-fixture") {
         m_partId = "opened-step";
     }
     m_sourcePath = std::move(config.sourcePath);
+    m_midProcessDirectory = std::move(config.midProcessDirectory);
     m_sourceFormat = std::move(config.openFormat);
     m_sourceChecksum = std::move(config.checksum);
     m_rotationLimitNote = std::move(config.rotationLimitNote);
@@ -363,6 +462,34 @@ void MainDataFlow::setForceCompensationSliceCopyFailForTest(bool enabled) {
 
 void MainDataFlow::setForceMissingCompensationSolidAtSliceForTest(bool enabled) {
     m_forceMissingCompensationAtSlice = enabled;
+}
+
+void MainDataFlow::setMidProcessDirectory(std::filesystem::path directory) {
+    m_midProcessDirectory = std::move(directory);
+}
+
+void MainDataFlow::setForceMidBrepWriteFailForTest(bool enabled) {
+    m_forceMidBrepWriteFail = enabled;
+}
+
+void MainDataFlow::setForceMidBrepReloadFailForTest(bool enabled) {
+    m_forceMidBrepReloadFail = enabled;
+}
+
+void MainDataFlow::setForceMidBrepReloadNonSolidForTest(bool enabled) {
+    m_forceMidBrepReloadNonSolid = enabled;
+}
+
+void MainDataFlow::setForceMidBrepCorruptFileBeforeReloadForTest(bool enabled) {
+    m_forceMidBrepCorruptBeforeReload = enabled;
+}
+
+void MainDataFlow::setForceMidBrepSameRolePathsForTest(bool enabled) {
+    m_forceMidBrepSameRolePaths = enabled;
+}
+
+void MainDataFlow::setForceMidBrepWriteOriginalPathForTest(bool enabled) {
+    m_forceMidBrepWriteOriginalPath = enabled;
 }
 
 void MainDataFlow::record(FlowStage stage, bool ok, std::string note) {
@@ -429,6 +556,18 @@ bool MainDataFlow::hasCompensationSolidMm() const noexcept {
 
 const TopoDS_Shape& MainDataFlow::compensationSolidMm() const noexcept {
     return m_compensationSolidMm;
+}
+
+bool MainDataFlow::hasCompensationSolidMemoryCopyMm() const noexcept {
+    return !m_compensationSolidMemoryCopyMm.IsNull();
+}
+
+const TopoDS_Shape& MainDataFlow::compensationSolidMemoryCopyMm() const noexcept {
+    return m_compensationSolidMemoryCopyMm;
+}
+
+bool MainDataFlow::midBrepReloadedCompensation() const noexcept {
+    return m_midBrepReloaded;
 }
 
 layout::PlacedPart MainDataFlow::makeFirstPassPart() const {
@@ -541,6 +680,112 @@ std::string MainDataFlow::mapSecondPassGateMarkers(bool layoutOk, bool supportOk
         }
     }
     return note.str();
+}
+
+bool MainDataFlow::persistAndReloadMidCompensationBrep() {
+    // 方案 K：过程中间 BREP（BRepTools/.brep）≠ 上机 BREP；不得静默退回仅内存 Solid。
+    m_midBrepReloaded = false;
+    m_compensationSolidMemoryCopyMm.Nullify();
+
+    auto failClosed = [this](const std::string& why) {
+        std::ostringstream note;
+        note << why << ";not-memory-only-second-pass-fallback"
+             << ";process-mid-brep-not-machine-ready"
+             << ";not-real-mesh-two-pass"
+             << ";not-LOCK-ARCH-1-or-3-unconditional-close";
+        record(FlowStage::MidCompensationBrep, false, note.str());
+        m_compensationSolidMm.Nullify();
+        m_midBrepReloaded = false;
+        m_mayExport = false;
+        return false;
+    };
+
+    if (!m_openedSource) {
+        return failClosed("mid-brep-opened-only");
+    }
+    if (m_compensationSolidMm.IsNull()) {
+        return failClosed("mid-brep-compensation-solid-missing");
+    }
+    if (m_midProcessDirectory.empty()) {
+        return failClosed("mid-brep-process-dir-missing");
+    }
+
+    std::filesystem::path partPath = m_midProcessDirectory / "mid-part-process.brep";
+    std::filesystem::path compPath = m_midProcessDirectory / "mid-compensation-solid.brep";
+    if (m_forceMidBrepSameRolePaths) {
+        partPath = compPath;
+    }
+    if (m_forceMidBrepWriteOriginalPath) {
+        if (m_sourcePath.empty()) {
+            return failClosed("mid-brep-original-path-missing");
+        }
+        compPath = m_sourcePath;
+    }
+
+    if (sameFilesystemPath(partPath, compPath)) {
+        return failClosed("mid-brep-same-role-path-reject");
+    }
+    if (!m_sourcePath.empty() &&
+        (sameFilesystemPath(partPath, m_sourcePath) || sameFilesystemPath(compPath, m_sourcePath))) {
+        return failClosed("mid-brep-target-is-original-path");
+    }
+
+    if (m_forceMidBrepWriteFail) {
+        return failClosed("mid-brep-write-forced-fail");
+    }
+
+    // 零件角色过程件：已摆放打开件拷贝（路径必须与补偿驱动不同）。
+    if (m_placedShapeMm.IsNull()) {
+        return failClosed("mid-brep-part-process-shape-missing");
+    }
+    if (!writeShapeAsBrepFile(m_placedShapeMm, partPath)) {
+        return failClosed("mid-brep-part-process-write-failed");
+    }
+    if (!writeShapeAsBrepFile(m_compensationSolidMm, compPath)) {
+        return failClosed("mid-brep-compensation-write-failed");
+    }
+    if (!std::filesystem::is_regular_file(partPath) || !std::filesystem::is_regular_file(compPath)) {
+        return failClosed("mid-brep-file-missing-after-write");
+    }
+
+    // 对照拷贝仅测例用；第二遍驱动必须来自重载。
+    m_compensationSolidMemoryCopyMm = m_compensationSolidMm;
+
+    if (m_forceMidBrepCorruptBeforeReload) {
+        std::ofstream corrupt(compPath, std::ios::binary | std::ios::trunc);
+        if (!corrupt) {
+            return failClosed("mid-brep-corrupt-inject-failed");
+        }
+        corrupt << "not-a-brep-corrupt-for-test\n";
+        corrupt.close();
+    }
+
+    if (m_forceMidBrepReloadFail) {
+        return failClosed("mid-brep-reload-forced-fail");
+    }
+
+    TopoDS_Shape reloaded;
+    if (!readShapeFromBrepFile(compPath, reloaded)) {
+        return failClosed("mid-brep-reload-failed-or-empty");
+    }
+    if (m_forceMidBrepReloadNonSolid || !shapeIsSolid(reloaded)) {
+        return failClosed("mid-brep-reloaded-not-solid");
+    }
+
+    m_compensationSolidMm = reloaded;
+    m_midBrepReloaded = true;
+
+    std::ostringstream note;
+    note << "mid-brep-reloaded-compensation"
+         << ";process-mid-brep-not-machine-ready"
+         << ";mid-part-process.brep"
+         << ";mid-compensation-solid.brep"
+         << ";not-memory-only-second-pass"
+         << ";not-real-mesh-two-pass"
+         << ";not-LOCK-ARCH-1-or-3-unconditional-close"
+         << ";not-calibrated";
+    record(FlowStage::MidCompensationBrep, true, note.str());
+    return true;
 }
 
 bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
@@ -680,6 +925,9 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
             note << "; " << gate;
         }
         note << "; compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
+        if (m_midBrepReloaded) {
+            note << "; mid-brep-reloaded-compensation";
+        }
     } else if (!ok) {
         // 合成失败路径：可含可检索闸门字样，但不得冒充 opened 加固成功 second-pass-envelope-ok。
         if (!layoutOk && (layoutVerdict == EnvelopeVerdict::RejectZTopFull ||
@@ -731,7 +979,18 @@ void MainDataFlow::prepareTaskPackRoles() {
         localTris = makeCompensationLoftTriangles();
         worldTris = export_::transformTrianglesByYawPose(localTris, second.pose);
     }
-    const layout::WorldAabbMm partWorld = export_::aabbOfTriangles(worldTris);
+    // 包络用补偿 Solid 的 B-Rep AABB（与第二遍同源驱动一致）；三角 STL 仅几何交换。
+    // 避免过程中间 BREP 往返后 IncrementalMesh 外包膨胀误触支撑体干涉闸。
+    layout::WorldAabbMm partWorld = export_::aabbOfTriangles(worldTris);
+    if (m_openedSource && !m_compensationSolidMm.IsNull()) {
+        Bnd_Box solidBox;
+        BRepBndLib::Add(m_compensationSolidMm, solidBox);
+        solidBox.SetGap(0.0);
+        if (!solidBox.IsVoid()) {
+            partWorld = {{solidBox.CornerMin().X(), solidBox.CornerMin().Y(), solidBox.CornerMin().Z()},
+                         {solidBox.CornerMax().X(), solidBox.CornerMax().Y(), solidBox.CornerMax().Z()}};
+        }
+    }
     const std::vector<std::uint8_t> partStl =
         export_::writeAsciiTriangleMeshStl("part-compensated", worldTris);
     m_pack.setRoleMeshStl(export_::TaskPackRole::PartCompensated, partWorld, partStl);
@@ -853,6 +1112,9 @@ bool MainDataFlow::runSliceAndPack() {
             note << "; slice-compensation-solid"
                  << "; source=compensation-solid-horizontal-section"
                  << "; already-placed-compensation-solid";
+            if (m_midBrepReloaded) {
+                note << "; mid-brep-reloaded-compensation";
+            }
             m_slicedCompensationSolid = sliceCheck.mayExport();
         } else if (m_slice.hasPlacedShapeMm()) {
             // 不应再作为 opened 成功主路径；保留字样仅供非工作流单元对照。
@@ -882,6 +1144,8 @@ bool MainDataFlow::runMainPath() {
     m_uniformScaleInDelivery = false;
     m_mayExport = false;
     m_secondPassOk = false;
+    m_midBrepReloaded = false;
+    m_compensationSolidMemoryCopyMm.Nullify();
 
     // 1) 第一遍定向/排版
     m_layout1.clear();
@@ -1012,6 +1276,11 @@ bool MainDataFlow::runMainPath() {
         if (!compOk) {
             return false;
         }
+        // 方案 K：过程中间 BREP 另存并重载；E/J/PACK 必须以重载体为驱动（非上机 BREP）。
+        if (!persistAndReloadMidCompensationBrep()) {
+            m_mayExport = false;
+            return false;
+        }
     } else {
         const auto compensation = m_deform.makeCompensationFromRelease();
         const bool compOk = !compensation.points.empty();
@@ -1020,6 +1289,9 @@ bool MainDataFlow::runMainPath() {
         if (!compOk) {
             return false;
         }
+        // 合成路径：不得出现 opened 中段重载成功标记。
+        m_midBrepReloaded = false;
+        m_compensationSolidMemoryCopyMm.Nullify();
     }
 
     // 6) 第二遍排版与支撑校核
@@ -1133,6 +1405,7 @@ std::string MainDataFlow::serializeTrace() const {
     out << "\n";
     out << "opened_aabb_source=" << (m_openedSource ? 1 : 0) << "\n";
     out << "opened_shape_source=" << (openedShapeConfigured() ? 1 : 0) << "\n";
+    out << "mid_brep_reloaded_compensation=" << (m_midBrepReloaded ? 1 : 0) << "\n";
     out << "first_pass_part_id=" << m_partId << "\n";
     out << "release_separate=" << (m_releaseWasSeparate ? 1 : 0) << "\n";
     out << "uniform_scale_in_delivery=" << (m_uniformScaleInDelivery ? 1 : 0) << "\n";

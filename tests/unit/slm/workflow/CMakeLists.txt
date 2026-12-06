@@ -1,6 +1,7 @@
 add_executable(steplens_slm_workflow_tests
     MainDataFlowTest.cpp
     GateSecondPassMainDataFlowTest.cpp
+    MidBrepMainDataFlowTest.cpp
     OpenedAabbMainDataFlowTest.cpp
     OpenedShapeSliceMainDataFlowTest.cpp
     OpenedShapeSupportMainDataFlowTest.cpp)
