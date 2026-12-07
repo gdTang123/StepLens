@@ -4,11 +4,14 @@ add_executable(steplens_slm_workflow_tests
     MidBrepMainDataFlowTest.cpp
     OpenedAabbMainDataFlowTest.cpp
     OpenedShapeSliceMainDataFlowTest.cpp
-    OpenedShapeSupportMainDataFlowTest.cpp)
+    OpenedShapeSupportMainDataFlowTest.cpp
+    OpenedProductMainPathWireTest.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/OpenedMainPathWire.cpp)
 target_include_directories(steplens_slm_workflow_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(steplens_slm_workflow_tests PRIVATE
     steplens::slm_workflow
     steplens::slm_ui
+    steplens::slm_common
     steplens::model
     GTest::gtest_main)
 steplens_apply_warnings(steplens_slm_workflow_tests)

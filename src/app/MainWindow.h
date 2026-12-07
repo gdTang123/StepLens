@@ -69,6 +69,10 @@ private:
     void attachSlmOverlayChannel();
     // 薄接线：把已打开文档 AABB / 毫米形体拷贝交给 ProcessOverlayChannel；不跑主路径、不改 SceneHost。
     void refreshOpenedDocumentAabbBinding();
+    // 方案 M：打开成功且非空工艺形体拷贝就绪后，一次性调度已有 MainDataFlow::runMainPath。
+    // 不得塞进每 tick refreshUi / refreshOpenedDocumentAabbBinding 无条件重入；不挂仅 showSlmWorkbenchPanel。
+    void scheduleOpenedMainPathOnceIfReady();
+    void tryRunOpenedMainPathOnce();
 
     struct WindowLifetimeTrace {
         const char* event;
@@ -107,6 +111,8 @@ private:
     bool m_dumpQuitArmed = false;
     bool m_quitWhenReadyArmed = false;
     bool m_closeWhileBusyArmed = false;
+    // 方案 M：每个打开会话至多调度一次主路径（默认空 mid 目录走方案 L）。
+    bool m_openedMainPathAttempted = false;
     // 后声明的成员先析构：自定义析构体结束后立刻记下成员拆除开始。
     WindowLifetimeTrace m_traceMembersBegin{"mainwindow-members-begin"};
 };
