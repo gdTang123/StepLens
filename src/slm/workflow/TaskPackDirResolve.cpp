@@ -85,8 +85,7 @@ bool pathLooksLikeMidBrepProcessDir(const std::filesystem::path& directory) {
 
 TaskPackDirectoryResolveOutcome resolveTaskPackDirectory(const std::filesystem::path& explicitOrEmpty,
                                                          const std::filesystem::path& sourcePath,
-                                                         std::string_view checksum,
-                                                         std::string_view partId,
+                                                         std::string_view checksum, std::string_view partId,
                                                          std::string_view openFormat,
                                                          bool forceAutoResolveFailForTest) {
     TaskPackDirectoryResolveOutcome out;

@@ -131,8 +131,7 @@ TEST(SlmOpenedProductMainPathWire, OpenedShapeRunsMainPathAutoResolvesMidDir) {
     EXPECT_TRUE(pathContainsSegment(outcome.midProcessDirectory, "mid-brep-process"));
     EXPECT_TRUE(pathContainsSegment(outcome.taskPackDirectory, "task-pack"));
     EXPECT_FALSE(pathContainsSegment(outcome.taskPackDirectory, "mid-brep-process"));
-    EXPECT_NE(outcome.midProcessDirectory.lexically_normal(),
-              outcome.taskPackDirectory.lexically_normal());
+    EXPECT_NE(outcome.midProcessDirectory.lexically_normal(), outcome.taskPackDirectory.lexically_normal());
 
     EXPECT_NE(outcome.trace.find("mid-brep-process-dir-auto-resolved"), std::string::npos);
     EXPECT_NE(outcome.trace.find("mid-brep-reloaded-compensation"), std::string::npos);
@@ -321,16 +320,16 @@ TEST(SlmOpenedProductMainPathWire, TaskPackDirResolveDoesNotReuseMidBrepProcess)
     const auto checksum = steplens::slm::checksumFile(original);
     ASSERT_TRUE(checksum.has_value());
 
-    const auto resolved = steplens::slm::workflow::resolveTaskPackDirectory(
-        {}, original, *checksum, "opened-step", "step", false);
+    const auto resolved = steplens::slm::workflow::resolveTaskPackDirectory({}, original, *checksum,
+                                                                            "opened-step", "step", false);
     ASSERT_TRUE(resolved.ok);
     EXPECT_TRUE(resolved.autoResolved);
     EXPECT_FALSE(resolved.usedExplicit);
     EXPECT_TRUE(pathContainsSegment(resolved.directory, "task-pack"));
     EXPECT_FALSE(pathContainsSegment(resolved.directory, "mid-brep-process"));
 
-    const auto forced = steplens::slm::workflow::resolveTaskPackDirectory(
-        {}, original, *checksum, "opened-step", "step", true);
+    const auto forced = steplens::slm::workflow::resolveTaskPackDirectory({}, original, *checksum,
+                                                                          "opened-step", "step", true);
     EXPECT_FALSE(forced.ok);
     EXPECT_EQ(forced.failMarker, "task-pack-dir-auto-resolve-failed");
 }
