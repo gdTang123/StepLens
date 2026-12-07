@@ -939,16 +939,23 @@ void MainWindow::tryRunOpenedMainPathOnce() {
     if (m_hasSelection) {
         nodeId = m_selectedId;
     }
-    // 方案 M：默认不注入 midProcessDirectory；空目录走已锁方案 L。
+    // 方案 M/N：默认不注入 midProcessDirectory / taskPackDirectory；空目录走 L 与 N 自动解析。
     // 即使成功也不得宣传补偿效果 / 上机 / 第 1 或第 3 项无条件闭合；本机绿 ≠ 产品验收。
+    // mayExport ≠ 已落盘；taskPackSaved 才表示任务包写出（未验证；非上机；仅几何交换）。
     const auto outcome =
         app::runOpenedMainPathAfterShapeReady(*m_treeDocument, nodeId, m_currentOpenPath, format);
     if (outcome.skippedNoPlacedShape) {
         Log::info("opened-mainpath-wire skipped: no placed shape (AABB-only is not mid-path green)");
         return;
     }
+    if (outcome.ok && outcome.mayExport && outcome.taskPackSaved) {
+        Log::info("opened-mainpath-wire saved task pack (unverified; not machine-ready; "
+                  "STL geometry exchange only; process mid BREP ≠ machine-ready)");
+        return;
+    }
     if (outcome.ok && outcome.mayExport) {
-        Log::info("opened-mainpath-wire ran MainDataFlow::runMainPath (process mid BREP ≠ machine-ready)");
+        Log::warn("opened-mainpath-wire mayExport but task pack not saved "
+                  "(mayExport is not disk write)");
         return;
     }
     Log::warn("opened-mainpath-wire MainDataFlow closed without export");
