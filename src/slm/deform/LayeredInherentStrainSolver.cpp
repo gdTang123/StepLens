@@ -34,6 +34,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace steplens::slm::deform {
@@ -312,6 +314,7 @@ void LayeredInherentStrainSolver::configureCantilever(double lengthMm, double wi
     m_originZ = 0.0;
     m_probeCount = std::max(2, probeCountAlongLength);
     m_shapeAware = false;
+    m_realMeshTwoPassMin = false;
     m_lastRejectReason.clear();
 
     m_layers.deviceLayerMm = ProcessWindowRecord::layerThicknessMm();
@@ -333,15 +336,32 @@ void LayeredInherentStrainSolver::configureCantilever(double lengthMm, double wi
     }
 }
 
+void LayeredInherentStrainSolver::clearProcessMesh() {
+    m_meshNodes.clear();
+    m_meshEdges.clear();
+    m_meshRingCount = 0;
+    m_meshLayerCount = 0;
+    m_realMeshTwoPassMin = false;
+}
+
 void LayeredInherentStrainSolver::clearPlacedShape() {
     m_placedShapeMm.Nullify();
     m_shapeAware = false;
+    clearProcessMesh();
     m_layerProps.clear();
     m_probeStations.clear();
 }
 
 bool LayeredInherentStrainSolver::shapeAware() const noexcept {
     return m_shapeAware;
+}
+
+bool LayeredInherentStrainSolver::realMeshTwoPassMin() const noexcept {
+    return m_realMeshTwoPassMin;
+}
+
+std::size_t LayeredInherentStrainSolver::meshNodeCount() const noexcept {
+    return m_meshNodes.size();
 }
 
 const std::string& LayeredInherentStrainSolver::lastRejectReason() const noexcept {
@@ -411,7 +431,13 @@ bool LayeredInherentStrainSolver::configureFromPlacedShapeMm(const TopoDS_Shape&
         return fail(layerFail.c_str());
     }
 
+    std::string meshFail;
+    if (!rebuildLayeredProcessMesh(&meshFail)) {
+        return fail(meshFail.c_str());
+    }
+
     m_shapeAware = true;
+    m_realMeshTwoPassMin = true;
     m_lastRejectReason.clear();
     if (rejectReason != nullptr) {
         rejectReason->clear();
@@ -480,6 +506,85 @@ bool LayeredInherentStrainSolver::rebuildShapeLayerProps(std::string* rejectReas
         s.y = localCy;
         s.z = m_heightMm;
         m_probeStations.push_back(s);
+    }
+    return true;
+}
+
+bool LayeredInherentStrainSolver::rebuildLayeredProcessMesh(std::string* rejectReason) {
+    clearProcessMesh();
+    auto fail = [&](const char* reason) {
+        clearProcessMesh();
+        if (rejectReason != nullptr) {
+            *rejectReason = reason;
+        }
+        return false;
+    };
+    if (m_placedShapeMm.IsNull() || m_layerProps.empty()) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;empty-layer-props");
+    }
+
+    constexpr int kRingCount = 24;
+    const int layerCount = static_cast<int>(m_layerProps.size());
+    std::vector<std::vector<gp_Pnt>> rings;
+    rings.reserve(static_cast<std::size_t>(layerCount));
+    for (int k = 0; k < layerCount; ++k) {
+        const LayerSectionProps& props = m_layerProps[static_cast<std::size_t>(k)];
+        if (!props.valid) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;invalid-layer");
+        }
+        TopoDS_Wire sectionWire;
+        if (!largestSectionWireAtZ(m_placedShapeMm, props.zMid, &sectionWire)) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;section-wire-empty");
+        }
+        std::vector<gp_Pnt> worldPts;
+        if (!discretizeWirePoints(sectionWire, kRingCount, &worldPts) ||
+            static_cast<int>(worldPts.size()) != kRingCount) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;ring-discretize-failed");
+        }
+        rings.push_back(std::move(worldPts));
+    }
+    if (rings.size() < 2) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;too-few-mesh-layers");
+    }
+
+    m_meshRingCount = kRingCount;
+    m_meshLayerCount = static_cast<int>(rings.size());
+    m_meshNodes.reserve(static_cast<std::size_t>(m_meshLayerCount * m_meshRingCount));
+    for (int k = 0; k < m_meshLayerCount; ++k) {
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            const gp_Pnt& wp = rings[static_cast<std::size_t>(k)][static_cast<std::size_t>(r)];
+            MeshNode node;
+            node.x = wp.X() - m_originX;
+            node.y = wp.Y() - m_originY;
+            node.z = wp.Z() - m_originZ;
+            node.layer = k;
+            node.ring = r;
+            if (!(node.z >= -1e-6) || !(node.z <= m_heightMm + 1e-3)) {
+                return fail("mesh-build-failed;not-aabb-size-fallback;node-z-out-of-range");
+            }
+            m_meshNodes.push_back(node);
+        }
+    }
+
+    // 同层环边 + 层间同环号柱边：固定拓扑，建造/释放共用。
+    m_meshEdges.reserve(static_cast<std::size_t>(m_meshLayerCount * m_meshRingCount * 2));
+    for (int k = 0; k < m_meshLayerCount; ++k) {
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            const int i0 = k * m_meshRingCount + r;
+            const int i1 = k * m_meshRingCount + ((r + 1) % m_meshRingCount);
+            m_meshEdges.emplace_back(i0, i1);
+            if (k + 1 < m_meshLayerCount) {
+                const int iUp = (k + 1) * m_meshRingCount + r;
+                m_meshEdges.emplace_back(i0, iUp);
+            }
+        }
+    }
+
+    if (m_meshNodes.size() < 8 || m_meshEdges.empty()) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;degenerate-mesh");
+    }
+    if (rejectReason != nullptr) {
+        rejectReason->clear();
     }
     return true;
 }
@@ -814,14 +919,41 @@ DisplacementField LayeredInherentStrainSolver::sampleField(SolvePhase phase, dou
     return field;
 }
 
+DisplacementField LayeredInherentStrainSolver::sampleMeshField(SolvePhase phase, double kappa,
+                                                               double axial) const {
+    DisplacementField field;
+    field.phase = phase;
+    field.probes.reserve(m_meshNodes.size());
+    for (const MeshNode& node : m_meshNodes) {
+        ProbeDisplacement p;
+        p.position = {node.x, node.y, node.z};
+        const double x = node.x;
+        if (phase == SolvePhase::Build) {
+            // 建造态：基板约束下 uz≈0；试验固有应变轴向微缩写到节点自由度。
+            p.displacement = {axial * x * 0.05, 0.0, 0.0};
+        } else {
+            // 释放态：同一拓扑第二遍；κ 仍由试验固有应变 + 截面调制得到。
+            p.displacement = {axial * x, 0.0, 0.5 * kappa * x * x};
+        }
+        field.probes.push_back(p);
+    }
+    return field;
+}
+
 DisplacementField LayeredInherentStrainSolver::solveBuildState() const {
     const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
+    if (m_realMeshTwoPassMin && !m_meshNodes.empty()) {
+        return sampleMeshField(SolvePhase::Build, 0.0, axial);
+    }
     return sampleField(SolvePhase::Build, 0.0, axial);
 }
 
 DisplacementField LayeredInherentStrainSolver::solveReleaseStep() const {
     const double kappa = releaseCurvaturePerMm();
     const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
+    if (m_realMeshTwoPassMin && !m_meshNodes.empty()) {
+        return sampleMeshField(SolvePhase::Released, kappa, axial);
+    }
     return sampleField(SolvePhase::Released, kappa, axial);
 }
 

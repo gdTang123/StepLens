@@ -27,6 +27,10 @@ bool DeformPrediction::shapeAwareConfigured() const noexcept {
     return m_solver.shapeAware();
 }
 
+bool DeformPrediction::realMeshTwoPassMin() const noexcept {
+    return m_solver.realMeshTwoPassMin();
+}
+
 const std::string& DeformPrediction::lastConfigRejectReason() const noexcept {
     return m_solver.lastRejectReason();
 }
@@ -156,13 +160,22 @@ std::vector<std::uint8_t> DeformPrediction::serializeCompensationAndStrainRecord
     std::ostringstream out;
     out << "steplens-slm-deform-v1\n";
     out << "status=unverified-task-A-software-gate;not-calibrated;not-compensation-effect;"
-           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close\n";
+           "not-LOCK-ARCH-1-or-3-unconditional-close;";
+    if (m_solver.realMeshTwoPassMin()) {
+        out << "real-mesh-two-pass-min;same-topology-two-pass;not-external-fem\n";
+    } else {
+        out << "not-real-mesh-two-pass\n";
+    }
     out << "method=equivalent-residual-strain+layer-static+separate-release;not-uniform-scale;"
            "not-fem\n";
     if (m_solver.shapeAware()) {
-        out << "entry=shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated\n";
+        out << "entry=shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated";
+        if (m_solver.realMeshTwoPassMin()) {
+            out << ";real-mesh-two-pass-min;mesh-nodes=" << m_solver.meshNodeCount();
+        }
+        out << "\n";
     } else {
-        out << "entry=cantilever-rect-size;synthetic-or-contrast\n";
+        out << "entry=cantilever-rect-size;synthetic-or-contrast;not-real-mesh-two-pass\n";
     }
     out << "device=" << ProcessWindowRecord::device() << "\n";
     out << "material=" << ProcessWindowRecord::material() << "\n";

@@ -28,6 +28,8 @@ public:
                                                   int mergeDeviceLayers = 10, int probeCount = 9);
 
     [[nodiscard]] bool shapeAwareConfigured() const noexcept;
+    // opened 自研分层网格两遍最小切口成功时为 true；悬臂回退时为 false。
+    [[nodiscard]] bool realMeshTwoPassMin() const noexcept;
     [[nodiscard]] const std::string& lastConfigRejectReason() const noexcept;
 
     // 软件门试验张量（收缩型、允许各向异性）。不是已校准 FS421M+TC4 参数。
