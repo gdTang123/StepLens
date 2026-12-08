@@ -203,6 +203,11 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     EXPECT_NE(trace.find("not-aabb-size-only"), std::string::npos);
     EXPECT_NE(trace.find("not-fem"), std::string::npos);
     EXPECT_NE(trace.find("not-calibrated"), std::string::npos);
+    EXPECT_NE(trace.find("real-mesh-two-pass-min"), std::string::npos);
+    EXPECT_NE(trace.find("same-topology-two-pass"), std::string::npos);
+    EXPECT_NE(trace.find("not-compensation-effect"), std::string::npos);
+    EXPECT_NE(trace.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    EXPECT_EQ(trace.find("not-real-mesh-two-pass"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
 
@@ -459,10 +464,12 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SyntheticFixtureStillUsesAabbSupports) {
     // D2：合成成功路径页眉不得含 loft-body-contact。
     EXPECT_EQ(trace.find("loft-body-contact"), std::string::npos);
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
-    // 变形：合成不得冒充 shape-aware-layer-static / surface-inverse-solid。
+    // 变形：合成不得冒充 shape-aware-layer-static / surface-inverse-solid / 网格两遍。
     EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
     EXPECT_EQ(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_EQ(trace.find("mid-brep-reloaded-compensation"), std::string::npos);
+    EXPECT_EQ(trace.find("real-mesh-two-pass-min"), std::string::npos);
+    EXPECT_NE(trace.find("not-real-mesh-two-pass"), std::string::npos);
     EXPECT_NE(trace.find("solver-cantilever-rect-along-x"), std::string::npos);
     EXPECT_NE(trace.find("compensation-centerline-loft"), std::string::npos);
     EXPECT_FALSE(flow.uniformScaleEnteredDelivery());
