@@ -628,7 +628,8 @@ bool LayeredInherentStrainSolver::rebuildLayeredProcessMesh(std::string* rejectR
             if (k + 1 < m_meshLayerCount) {
                 const int iUp = (k + 1) * m_meshRingCount + r;
                 const int iBraceFwd = (k + 1) * m_meshRingCount + ((r + 1) % m_meshRingCount);
-                const int iBraceBack = (k + 1) * m_meshRingCount + ((r + m_meshRingCount - 1) % m_meshRingCount);
+                const int iBraceBack =
+                    (k + 1) * m_meshRingCount + ((r + m_meshRingCount - 1) % m_meshRingCount);
                 m_meshEdges.push_back(MeshEdge{i0, iUp});
                 m_meshEdges.push_back(MeshEdge{i0, iBraceFwd});
                 m_meshEdges.push_back(MeshEdge{i0, iBraceBack});
@@ -750,8 +751,7 @@ Vec3Mm LayeredInherentStrainSolver::interpolateMeshDisplacement(const std::vecto
     const double denom = z1 - z0;
     const double t = (std::abs(denom) > 1e-12) ? (zLocalMm - z0) / denom : 0.0;
     const double tc = std::min(1.0, std::max(0.0, t));
-    return Vec3Mm{ux0 * (1.0 - tc) + ux1 * tc, uy0 * (1.0 - tc) + uy1 * tc,
-                  uz0 * (1.0 - tc) + uz1 * tc};
+    return Vec3Mm{ux0 * (1.0 - tc) + ux1 * tc, uy0 * (1.0 - tc) + uy1 * tc, uz0 * (1.0 - tc) + uz1 * tc};
 }
 
 Vec3Mm LayeredInherentStrainSolver::evaluateReleaseDisplacementLocal(double xLocalMm, double yLocalMm,
@@ -1094,8 +1094,7 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
         if (fi < 0 || fj < 0) {
             return;
         }
-        K[static_cast<std::size_t>(fi) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(fj)] +=
-            v;
+        K[static_cast<std::size_t>(fi) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(fj)] += v;
     };
     auto addF = [&](int dof, double v) {
         const int f = freeOfDof[static_cast<std::size_t>(dof)];
@@ -1114,8 +1113,7 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
     }
     for (std::size_t e = 0; e < m_meshEdges.size(); ++e) {
         const MeshEdge& edge = m_meshEdges[e];
-        if (!nodeActive[static_cast<std::size_t>(edge.a)] ||
-            !nodeActive[static_cast<std::size_t>(edge.b)]) {
+        if (!nodeActive[static_cast<std::size_t>(edge.a)] || !nodeActive[static_cast<std::size_t>(edge.b)]) {
             continue;
         }
         const MeshNode& na = m_meshNodes[static_cast<std::size_t>(edge.a)];
@@ -1165,8 +1163,8 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
         double best = std::abs(A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
                                  static_cast<std::size_t>(col)]);
         for (int r = col + 1; r < nFree; ++r) {
-            const double v = std::abs(
-                A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)]);
+            const double v = std::abs(A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                                        static_cast<std::size_t>(col)]);
             if (v > best) {
                 best = v;
                 pivot = r;
@@ -1184,20 +1182,22 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
             }
             std::swap(b[static_cast<std::size_t>(col)], b[static_cast<std::size_t>(pivot)]);
         }
-        const double diag =
-            A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)];
+        const double diag = A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                              static_cast<std::size_t>(col)];
         for (int r = col + 1; r < nFree; ++r) {
-            const double factor =
-                A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)] /
-                diag;
+            const double factor = A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                                    static_cast<std::size_t>(col)] /
+                                  diag;
             if (factor == 0.0) {
                 continue;
             }
-            A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)] = 0.0;
+            A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)] =
+                0.0;
             for (int c = col + 1; c < nFree; ++c) {
-                A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(c)] -=
-                    factor *
-                    A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(c)];
+                A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                  static_cast<std::size_t>(c)] -=
+                    factor * A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                               static_cast<std::size_t>(c)];
             }
             b[static_cast<std::size_t>(r)] -= factor * b[static_cast<std::size_t>(col)];
         }
@@ -1207,7 +1207,8 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
     for (int i = nFree - 1; i >= 0; --i) {
         double sum = b[static_cast<std::size_t>(i)];
         for (int c = i + 1; c < nFree; ++c) {
-            sum -= A[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(c)] *
+            sum -= A[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) +
+                     static_cast<std::size_t>(c)] *
                    xFree[static_cast<std::size_t>(c)];
         }
         const double diag =
@@ -1227,7 +1228,8 @@ bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>&
     for (int i = 0; i < nFree; ++i) {
         double ku = 0.0;
         for (int j = 0; j < nFree; ++j) {
-            ku += K[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(j)] *
+            ku += K[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) +
+                    static_cast<std::size_t>(j)] *
                   xFree[static_cast<std::size_t>(j)];
         }
         const double ri = ku - F[static_cast<std::size_t>(i)];
@@ -1289,9 +1291,9 @@ bool LayeredInherentStrainSolver::solveMeshBuildAccumulated(std::vector<Vec3Mm>*
 
     uOut->resize(static_cast<std::size_t>(nNodes));
     for (int i = 0; i < nNodes; ++i) {
-        (*uOut)[static_cast<std::size_t>(i)] = Vec3Mm{uAccum[static_cast<std::size_t>(i * 3 + 0)],
-                                                     uAccum[static_cast<std::size_t>(i * 3 + 1)],
-                                                     uAccum[static_cast<std::size_t>(i * 3 + 2)]};
+        (*uOut)[static_cast<std::size_t>(i)] =
+            Vec3Mm{uAccum[static_cast<std::size_t>(i * 3 + 0)], uAccum[static_cast<std::size_t>(i * 3 + 1)],
+                   uAccum[static_cast<std::size_t>(i * 3 + 2)]};
     }
     return true;
 }
@@ -1326,9 +1328,9 @@ bool LayeredInherentStrainSolver::solveMeshRelease(std::vector<Vec3Mm>* uOut) {
     }
     uOut->resize(static_cast<std::size_t>(nNodes));
     for (int i = 0; i < nNodes; ++i) {
-        (*uOut)[static_cast<std::size_t>(i)] = Vec3Mm{uDof[static_cast<std::size_t>(i * 3 + 0)],
-                                                     uDof[static_cast<std::size_t>(i * 3 + 1)],
-                                                     uDof[static_cast<std::size_t>(i * 3 + 2)]};
+        (*uOut)[static_cast<std::size_t>(i)] =
+            Vec3Mm{uDof[static_cast<std::size_t>(i * 3 + 0)], uDof[static_cast<std::size_t>(i * 3 + 1)],
+                   uDof[static_cast<std::size_t>(i * 3 + 2)]};
     }
     return true;
 }
