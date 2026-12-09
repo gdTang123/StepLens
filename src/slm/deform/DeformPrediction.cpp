@@ -31,6 +31,14 @@ bool DeformPrediction::realMeshTwoPassMin() const noexcept {
     return m_solver.realMeshTwoPassMin();
 }
 
+bool DeformPrediction::meshDofBuildSolved() const noexcept {
+    return m_solver.meshDofBuildSolved();
+}
+
+bool DeformPrediction::meshDofReleaseSolved() const noexcept {
+    return m_solver.meshDofReleaseSolved();
+}
+
 const std::string& DeformPrediction::lastConfigRejectReason() const noexcept {
     return m_solver.lastRejectReason();
 }
@@ -138,8 +146,8 @@ double DeformPrediction::maxDeviationToNominalAfterCompensationReprediction() co
         return 0.0;
     }
     // 同一参数再预测：线性固有应变下 u2≈u，补偿点 + u2 回到名义，偏差→0。
-    // 数值可逆门，不是打印精度，未验证补偿效果。
-    const DisplacementField again = m_solver.solveReleaseStep();
+    // 数值可逆门，不是打印精度，未验证补偿效果。不在此重解，以免 const 路径改求解缓存。
+    const DisplacementField& again = *m_release;
     const CompensationBody comp = makeCompensationFromRelease();
     double maxDev = 0.0;
     const std::size_t n = std::min(comp.points.size(), again.probes.size());
@@ -171,7 +179,10 @@ std::vector<std::uint8_t> DeformPrediction::serializeCompensationAndStrainRecord
     if (m_solver.shapeAware()) {
         out << "entry=shape-aware-layer-static;not-aabb-size-only;not-fem;not-calibrated";
         if (m_solver.realMeshTwoPassMin()) {
-            out << ";real-mesh-two-pass-min;mesh-nodes=" << m_solver.meshNodeCount();
+            out << ";real-mesh-two-pass-min;mesh-dof-driven;mesh-nodes=" << m_solver.meshNodeCount()
+                << ";mesh-edges=" << m_solver.meshEdgeCount();
+        } else {
+            out << ";not-real-mesh-two-pass";
         }
         out << "\n";
     } else {

@@ -1449,6 +1449,9 @@ bool MainDataFlow::runMainPath() {
             note << ";shape-aware-layer-static;not-aabb-size-only;not-fem";
             if (m_deform.realMeshTwoPassMin()) {
                 note << ";real-mesh-two-pass-min;same-topology-two-pass;mesh-dof-driven";
+            } else if (m_deform.meshDofBuildSolved()) {
+                // 建造态网格自由度已解出，释放步尚未完成：不写正向 two-pass，也不写否定以免污染成功迹。
+                note << ";mesh-dof-driven;same-topology-build";
             } else {
                 note << ";not-real-mesh-two-pass";
             }
@@ -1469,7 +1472,9 @@ bool MainDataFlow::runMainPath() {
         std::ostringstream note;
         note << "separate-release-step;not-build-state-displacement";
         if (m_deform.realMeshTwoPassMin()) {
-            note << ";real-mesh-two-pass-min;same-topology-two-pass";
+            note << ";real-mesh-two-pass-min;same-topology-two-pass;mesh-dof-driven";
+        } else {
+            note << ";not-real-mesh-two-pass";
         }
         record(FlowStage::DeformRelease, releaseOk, note.str());
     }

@@ -197,6 +197,11 @@ if(STEPLENS_OCCT_CONTRACT)
             LABELS "unit;occt-contract"
             ENVIRONMENT "ASAN_OPTIONS=halt_on_error=1:detect_leaks=0")
 
+    # OCCT_CONTRACT 早退前挂上已编的 SLM deform 契约测（无 Qt）。
+    if(TARGET steplens_slm_common)
+        add_subdirectory(slm)
+    endif()
+
     return()
 endif()
 

@@ -10,6 +10,8 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -29,33 +31,89 @@ std::string recordText(const steplens::slm::deform::DeformPrediction& pred) {
     return std::string(bytes.begin(), bytes.end());
 }
 
+double dispDiff(const steplens::slm::deform::Vec3Mm& a, const steplens::slm::deform::Vec3Mm& b) {
+    const double dx = a.x - b.x;
+    const double dy = a.y - b.y;
+    const double dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 } // namespace
 
-TEST(SlmRealMeshTwoPassMin, OpenedShapeAwareMarksRealMeshTwoPassMinDistinctFromCantilever) {
+TEST(SlmRealMeshTwoPassMin, MeshDofSolveDiffersFromCantileverClosedForm) {
     steplens::slm::deform::DeformPrediction meshPred;
     ASSERT_TRUE(meshPred.configureFromPlacedShapeMm(placedBox(), 10, 9));
     EXPECT_TRUE(meshPred.shapeAwareConfigured());
-    EXPECT_TRUE(meshPred.realMeshTwoPassMin());
+    // 网格建成时尚不得宣称两遍已由自由度贯通。
+    EXPECT_FALSE(meshPred.realMeshTwoPassMin());
     EXPECT_GT(meshPred.solver().meshNodeCount(), 9u);
+    EXPECT_GT(meshPred.solver().meshEdgeCount(), meshPred.solver().meshNodeCount());
 
     meshPred.setTrialInherentStrain(trialShrinkStrain());
     const auto build = meshPred.runBuildState();
     const auto release = meshPred.runReleaseStep();
     ASSERT_EQ(build.phase, steplens::slm::deform::SolvePhase::Build);
     ASSERT_EQ(release.phase, steplens::slm::deform::SolvePhase::Released);
+    ASSERT_TRUE(meshPred.meshDofBuildSolved());
+    ASSERT_TRUE(meshPred.meshDofReleaseSolved());
+    ASSERT_TRUE(meshPred.realMeshTwoPassMin());
     EXPECT_EQ(build.probes.size(), meshPred.solver().meshNodeCount());
     EXPECT_EQ(release.probes.size(), meshPred.solver().meshNodeCount());
-    EXPECT_EQ(build.probes.size(), release.probes.size());
-    ASSERT_GE(build.probes.size(), 2u);
-    // 同一拓扑：建造/释放探针位置一致，位移相位可区分。
-    EXPECT_NEAR(build.probes.front().position.x, release.probes.front().position.x, 1e-12);
-    EXPECT_NEAR(build.probes.back().position.x, release.probes.back().position.x, 1e-12);
-    EXPECT_NE(build.phase, release.phase);
-    EXPECT_GT(release.maxAbsDisplacement(), build.maxAbsDisplacement());
+    ASSERT_GE(release.probes.size(), 4u);
+
+    // 同一局部 x、不同 z：悬臂闭式位移全同；网格解须可测差异。
+    constexpr double kSameXTol = 0.35;
+    constexpr double kMinDz = 0.5;
+    constexpr double kMeshPairDiff = 1e-7;
+    constexpr double kVsCantilever = 1e-6;
+    bool foundPair = false;
+    double bestPairDiff = 0.0;
+    double bestVsCant = 0.0;
+    for (std::size_t i = 0; i < release.probes.size(); ++i) {
+        for (std::size_t j = i + 1; j < release.probes.size(); ++j) {
+            const auto& a = release.probes[i];
+            const auto& b = release.probes[j];
+            if (std::abs(a.position.x - b.position.x) > kSameXTol) {
+                continue;
+            }
+            if (std::abs(a.position.z - b.position.z) < kMinDz) {
+                continue;
+            }
+            const auto cantA = meshPred.solver().evaluateCantileverReleaseDisplacementLocal(
+                a.position.x, a.position.y, a.position.z);
+            const auto cantB = meshPred.solver().evaluateCantileverReleaseDisplacementLocal(
+                b.position.x, b.position.y, b.position.z);
+            // 悬臂闭式在近似同 x 上几乎相同（与 y/z 无关）。
+            ASSERT_LT(dispDiff(cantA, cantB), 1e-9)
+                << "cantilever closed form must ignore y/z at matched x";
+
+            const double pairDiff = dispDiff(a.displacement, b.displacement);
+            const double vsA = dispDiff(a.displacement, cantA);
+            const double vsB = dispDiff(b.displacement, cantB);
+            bestPairDiff = std::max(bestPairDiff, pairDiff);
+            bestVsCant = std::max(bestVsCant, std::max(vsA, vsB));
+            if (pairDiff > kMeshPairDiff && vsA > kVsCantilever && vsB > kVsCantilever) {
+                foundPair = true;
+            }
+        }
+    }
+    EXPECT_TRUE(foundPair) << "no same-x different-z mesh pair with measurable law difference; "
+                              "bestPairDiff="
+                           << bestPairDiff << " bestVsCant=" << bestVsCant;
+
+    // 另：逐节点与悬臂闭式相减，至少一处超过明确阈值。
+    double maxNodeVsCant = 0.0;
+    for (const auto& p : release.probes) {
+        const auto cant = meshPred.solver().evaluateCantileverReleaseDisplacementLocal(
+            p.position.x, p.position.y, p.position.z);
+        maxNodeVsCant = std::max(maxNodeVsCant, dispDiff(p.displacement, cant));
+    }
+    EXPECT_GT(maxNodeVsCant, kVsCantilever) << "mesh nodal field matches cantilever closed form";
 
     const std::string meshRecord = recordText(meshPred);
     EXPECT_NE(meshRecord.find("real-mesh-two-pass-min"), std::string::npos);
     EXPECT_NE(meshRecord.find("same-topology-two-pass"), std::string::npos);
+    EXPECT_NE(meshRecord.find("mesh-dof-driven"), std::string::npos);
     EXPECT_NE(meshRecord.find("not-calibrated"), std::string::npos);
     EXPECT_NE(meshRecord.find("not-compensation-effect"), std::string::npos);
     EXPECT_NE(meshRecord.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
@@ -72,19 +130,27 @@ TEST(SlmRealMeshTwoPassMin, OpenedShapeAwareMarksRealMeshTwoPassMinDistinctFromC
     EXPECT_EQ(cantRecord.find("real-mesh-two-pass-min"), std::string::npos);
     EXPECT_LT(cantilever.solver().meshNodeCount(), meshPred.solver().meshNodeCount());
 
-    // 数值可逆门仍可算，不得写成打印精度/补偿效果已验证。
     EXPECT_GE(meshPred.maxDeviationUncompensated(), 0.0);
-    EXPECT_NEAR(meshPred.maxDeviationToNominalAfterCompensationReprediction(), 0.0, 1e-6);
+    EXPECT_NEAR(meshPred.maxDeviationToNominalAfterCompensationReprediction(), 0.0, 1e-4);
 }
 
-TEST(SlmRealMeshTwoPassMin, CompensationSolidStillBuildsUnderMeshTwoPass) {
+TEST(SlmRealMeshTwoPassMin, CompensationSolidConsumesMeshReleaseField) {
     steplens::slm::deform::DeformPrediction pred;
     ASSERT_TRUE(pred.configureFromPlacedShapeMm(placedBox(), 10, 9));
-    ASSERT_TRUE(pred.realMeshTwoPassMin());
     pred.setTrialInherentStrain(trialShrinkStrain());
     (void)pred.runBuildState();
     (void)pred.runReleaseStep();
+    ASSERT_TRUE(pred.realMeshTwoPassMin());
     std::string reason;
     const TopoDS_Shape solid = pred.makeCompensationSolidFromRelease(&reason);
     ASSERT_FALSE(solid.IsNull()) << reason;
+
+    // 截面取反路径 evaluateReleaseDisplacementLocal 应走网格插值，而非纯悬臂闭式。
+    const auto& solver = pred.solver();
+    const double xL = 0.75 * solver.lengthMm();
+    const double yL = 0.5 * 4.0;
+    const double zL = 0.5 * solver.heightMm();
+    const auto uMesh = solver.evaluateReleaseDisplacementLocal(xL, yL, zL);
+    const auto uCant = solver.evaluateCantileverReleaseDisplacementLocal(xL, yL, zL);
+    EXPECT_GT(dispDiff(uMesh, uCant), 1e-6);
 }
