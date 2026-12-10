@@ -323,8 +323,7 @@ private:
                     return;
                 }
                 // 未停机时：队列非空但 inflight≠0，不得取出并 finish；用超时重检避免丢唤醒。
-                if (!m_stopping && m_head != nullptr
-                    && m_inFlight.load(std::memory_order_acquire) != 0) {
+                if (!m_stopping && m_head != nullptr && m_inFlight.load(std::memory_order_acquire) != 0) {
                     m_condition.wait_for(lock, std::chrono::milliseconds(20), [this] {
                         return m_stopping || m_inFlight.load(std::memory_order_acquire) == 0;
                     });
