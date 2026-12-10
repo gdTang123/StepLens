@@ -42,6 +42,7 @@ struct ReplaceProbe {
     std::atomic<int> callbackSubmits{0};
     std::atomic<bool> ranSuperseded{false};
     std::atomic<bool> ranLatest{false};
+    std::atomic<bool> allowFirstToExit{false};
 };
 
 } // namespace
@@ -219,6 +220,10 @@ TEST(LoadCoordinator, RapidSupersedeKeepsOnlyLatest) {
                 while (!session->token().isCancelled()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
+                // 取消只说明有更新的提交。首个请求继续占住工作线程，直到最新请求已经入队。
+                while (!probe->allowFirstToExit.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 session->noteBackgroundReleased();
             }});
         for (int i = 0; i < 400 && !probe->started.load(); ++i) {
@@ -234,6 +239,7 @@ TEST(LoadCoordinator, RapidSupersedeKeepsOnlyLatest) {
                 probe->ranLatest.store(true);
                 session->noteBackgroundReleased();
             }});
+        probe->allowFirstToExit.store(true, std::memory_order_release);
         probe->coordinator.waitUntilIdle();
     });
     EXPECT_TRUE(probe->started.load());
