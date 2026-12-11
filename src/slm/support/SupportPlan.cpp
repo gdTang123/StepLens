@@ -2,16 +2,27 @@
 
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <Poly_Triangulation.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Face.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Vec.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 namespace steplens::slm::support {
 namespace {
@@ -37,6 +48,163 @@ bool shapeHasNearPlanarBottomContour(const TopoDS_Shape& shape, double zSample) 
     return !wires.IsNull() && wires->Length() > 0;
 }
 
+struct DownTriangle {
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    double minX = 0.0;
+    double maxX = 0.0;
+    double minY = 0.0;
+    double maxY = 0.0;
+    double area = 0.0;
+};
+
+// 补偿实体离散三角化后收集朝下三角面（外法向 Z 分量显著为负）。
+bool collectDownwardTriangles(const TopoDS_Shape& shape, std::vector<DownTriangle>* out) {
+    if (out == nullptr || shape.IsNull()) {
+        return false;
+    }
+    out->clear();
+    BRepBuilderAPI_Copy copier(shape);
+    TopoDS_Shape meshShape = copier.Shape();
+    if (meshShape.IsNull()) {
+        return false;
+    }
+    BRepMesh_IncrementalMesh mesher(meshShape, 0.35, Standard_False, 0.7, Standard_True);
+    (void)mesher;
+
+    for (TopExp_Explorer faceIt(meshShape, TopAbs_FACE); faceIt.More(); faceIt.Next()) {
+        const TopoDS_Face face = TopoDS::Face(faceIt.Current());
+        TopLoc_Location loc;
+        const Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, loc);
+        if (triangulation.IsNull() || triangulation->NbTriangles() <= 0) {
+            continue;
+        }
+        const gp_Trsf tr = loc.Transformation();
+        const bool reverse = face.Orientation() == TopAbs_REVERSED;
+        for (int i = 1; i <= triangulation->NbTriangles(); ++i) {
+            int n1 = 0;
+            int n2 = 0;
+            int n3 = 0;
+            triangulation->Triangle(i).Get(n1, n2, n3);
+            if (reverse) {
+                std::swap(n2, n3);
+            }
+            const gp_Pnt p1 = triangulation->Node(n1).Transformed(tr);
+            const gp_Pnt p2 = triangulation->Node(n2).Transformed(tr);
+            const gp_Pnt p3 = triangulation->Node(n3).Transformed(tr);
+            const gp_Vec ab(p1, p2);
+            const gp_Vec ac(p1, p3);
+            const gp_Vec cross = ab.Crossed(ac);
+            const double twiceArea = cross.Magnitude();
+            if (!(twiceArea > 1.0e-12)) {
+                continue;
+            }
+            const double nz = cross.Z() / twiceArea;
+            // 朝下：外法向指向 -Z。
+            if (!(nz < -0.35)) {
+                continue;
+            }
+            DownTriangle tri;
+            tri.cx = (p1.X() + p2.X() + p3.X()) / 3.0;
+            tri.cy = (p1.Y() + p2.Y() + p3.Y()) / 3.0;
+            tri.cz = (p1.Z() + p2.Z() + p3.Z()) / 3.0;
+            tri.minX = std::min({p1.X(), p2.X(), p3.X()});
+            tri.maxX = std::max({p1.X(), p2.X(), p3.X()});
+            tri.minY = std::min({p1.Y(), p2.Y(), p3.Y()});
+            tri.maxY = std::max({p1.Y(), p2.Y(), p3.Y()});
+            tri.area = 0.5 * twiceArea;
+            out->push_back(tri);
+        }
+    }
+    return !out->empty();
+}
+
+int findClusterRoot(std::vector<int>& parent, int i) {
+    while (parent[static_cast<std::size_t>(i)] != i) {
+        parent[static_cast<std::size_t>(i)] = parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(i)])];
+        i = parent[static_cast<std::size_t>(i)];
+    }
+    return i;
+}
+
+void uniteCluster(std::vector<int>& parent, int a, int b) {
+    const int ra = findClusterRoot(parent, a);
+    const int rb = findClusterRoot(parent, b);
+    if (ra != rb) {
+        parent[static_cast<std::size_t>(rb)] = ra;
+    }
+}
+
+struct DownCluster {
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+    double minX = 0.0;
+    double maxX = 0.0;
+    double minY = 0.0;
+    double maxY = 0.0;
+    double area = 0.0;
+    int count = 0;
+};
+
+std::vector<DownCluster> clusterDownwardTriangles(const std::vector<DownTriangle>& tris, double joinMm) {
+    const int n = static_cast<int>(tris.size());
+    std::vector<int> parent(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        parent[static_cast<std::size_t>(i)] = i;
+    }
+    // 以三角面 XY 外包膨胀后的相交判定连通，避免仅靠重心距离把整片底面拆碎。
+    for (int i = 0; i < n; ++i) {
+        const DownTriangle& a = tris[static_cast<std::size_t>(i)];
+        for (int j = i + 1; j < n; ++j) {
+            const DownTriangle& b = tris[static_cast<std::size_t>(j)];
+            const bool overlapX = a.maxX + joinMm >= b.minX && b.maxX + joinMm >= a.minX;
+            const bool overlapY = a.maxY + joinMm >= b.minY && b.maxY + joinMm >= a.minY;
+            if (overlapX && overlapY) {
+                uniteCluster(parent, i, j);
+            }
+        }
+    }
+    std::vector<DownCluster> clusters(static_cast<std::size_t>(n));
+    std::vector<char> used(static_cast<std::size_t>(n), 0);
+    for (int i = 0; i < n; ++i) {
+        const int r = findClusterRoot(parent, i);
+        DownCluster& c = clusters[static_cast<std::size_t>(r)];
+        const DownTriangle& t = tris[static_cast<std::size_t>(i)];
+        if (!used[static_cast<std::size_t>(r)]) {
+            used[static_cast<std::size_t>(r)] = 1;
+            c.minX = t.minX;
+            c.maxX = t.maxX;
+            c.minY = t.minY;
+            c.maxY = t.maxY;
+        } else {
+            c.minX = std::min(c.minX, t.minX);
+            c.maxX = std::max(c.maxX, t.maxX);
+            c.minY = std::min(c.minY, t.minY);
+            c.maxY = std::max(c.maxY, t.maxY);
+        }
+        c.cx += t.cx * t.area;
+        c.cy += t.cy * t.area;
+        c.cz += t.cz * t.area;
+        c.area += t.area;
+        c.count += 1;
+    }
+    std::vector<DownCluster> out;
+    out.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        if (!used[static_cast<std::size_t>(i)] || !(clusters[static_cast<std::size_t>(i)].area > 1.0e-8)) {
+            continue;
+        }
+        DownCluster c = clusters[static_cast<std::size_t>(i)];
+        c.cx /= c.area;
+        c.cy /= c.area;
+        c.cz /= c.area;
+        out.push_back(c);
+    }
+    return out;
+}
+
 } // namespace
 
 void SupportPlan::clear() {
@@ -44,6 +212,8 @@ void SupportPlan::clear() {
     m_placedShapeMm.Nullify();
     m_loftBodyContact = false;
     m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
     m_supports.clear();
     m_nextId = 1;
 }
@@ -59,12 +229,15 @@ const std::optional<layout::PlacedPart>& SupportPlan::fixturePart() const noexce
 void SupportPlan::setPlacedFixtureShapeMm(TopoDS_Shape placedShapeMm) {
     m_placedShapeMm = std::move(placedShapeMm);
     m_rejectedNonPlanarBottom = false;
+    // 不在此清除 meshDriven：可编辑调整后重校核需保留方案 Q 来源标记。
 }
 
 void SupportPlan::clearPlacedFixtureShapeMm() {
     m_placedShapeMm.Nullify();
     m_loftBodyContact = false;
     m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
 }
 
 bool SupportPlan::hasPlacedFixtureShapeMm() const noexcept {
@@ -83,7 +256,17 @@ bool SupportPlan::lastGenerateRejectedNonPlanarBottom() const noexcept {
     return m_rejectedNonPlanarBottom;
 }
 
+bool SupportPlan::lastGenerateMeshDriven() const noexcept {
+    return m_meshDriven;
+}
+
+bool SupportPlan::lastGenerateMeshFailed() const noexcept {
+    return m_meshGenerateFailed;
+}
+
 std::size_t SupportPlan::generateFromWorldAabb() {
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
     const layout::WorldAabbMm partWorld = layout::worldAabbFromLocalYaw(m_part->localBox, m_part->pose);
     if (!(partWorld.min.z > 0.0)) {
         return 0;
@@ -107,6 +290,8 @@ std::size_t SupportPlan::generateFromWorldAabb() {
 
 std::size_t SupportPlan::generateFromPlacedShape() {
     m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
     Bnd_Box box;
     BRepBndLib::Add(m_placedShapeMm, box);
     box.SetGap(0.0);
@@ -156,6 +341,159 @@ std::size_t SupportPlan::generateFromPlacedShape() {
     support.suppressed = false;
     m_supports.push_back(std::move(support));
     return 1;
+}
+
+std::size_t SupportPlan::generateFromCompensationMesh() {
+    m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
+    if (!m_part.has_value() || !hasPlacedFixtureShapeMm()) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+
+    Bnd_Box box;
+    BRepBndLib::Add(m_placedShapeMm, box);
+    box.SetGap(0.0);
+    if (box.IsVoid()) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+    const double zmin = box.CornerMin().Z();
+    if (!(zmin > 0.0)) {
+        // 底面贴板：无需支撑；不算网格失败，也不得写正向网格驱动标记。
+        return 0;
+    }
+    const double extentZ = box.CornerMax().Z() - zmin;
+    // 近底层朝下三角面：区分悬垂中层与贴底板面；布置仍来自离散网格而非近底截面轮廓缩放。
+    const double bottomBand = zmin + std::max(0.75, std::min(2.5, 0.08 * std::max(extentZ, 1.0)));
+
+    std::vector<DownTriangle> down;
+    if (!collectDownwardTriangles(m_placedShapeMm, &down)) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+    std::vector<DownTriangle> nearBottom;
+    nearBottom.reserve(down.size());
+    for (const DownTriangle& t : down) {
+        if (t.cz <= bottomBand + 1.0e-9) {
+            nearBottom.push_back(t);
+        }
+    }
+    if (nearBottom.empty()) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+
+    // 转到夹具局部 XY 再聚类，使偏航形体足迹与支撑偏航一致（避免世界 AABB 棱柱穿出轮廓）。
+    const double yaw = m_part->pose.yawRadians;
+    const double cYaw = std::cos(yaw);
+    const double sYaw = std::sin(yaw);
+    const auto toLocalXy = [&](double wx, double wy) -> std::pair<double, double> {
+        const double dx = wx - m_part->pose.translation.x;
+        const double dy = wy - m_part->pose.translation.y;
+        return {cYaw * dx + sYaw * dy, -sYaw * dx + cYaw * dy};
+    };
+
+    std::vector<DownTriangle> localTris;
+    localTris.reserve(nearBottom.size());
+    for (const DownTriangle& t : nearBottom) {
+        DownTriangle local = t;
+        const auto cxy = toLocalXy(t.cx, t.cy);
+        local.cx = cxy.first;
+        local.cy = cxy.second;
+        const auto p00 = toLocalXy(t.minX, t.minY);
+        const auto p10 = toLocalXy(t.maxX, t.minY);
+        const auto p11 = toLocalXy(t.maxX, t.maxY);
+        const auto p01 = toLocalXy(t.minX, t.maxY);
+        local.minX = std::min({p00.first, p10.first, p11.first, p01.first});
+        local.maxX = std::max({p00.first, p10.first, p11.first, p01.first});
+        local.minY = std::min({p00.second, p10.second, p11.second, p01.second});
+        local.maxY = std::max({p00.second, p10.second, p11.second, p01.second});
+        localTris.push_back(local);
+    }
+
+    // 小膨胀连通共边三角面；垫块间隙（本测例约 20 mm）不得被粘连。
+    const double joinMm = 1.0;
+    const std::vector<DownCluster> clusters = clusterDownwardTriangles(localTris, joinMm);
+    if (clusters.empty()) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+
+    // 过滤噪声小簇；保留可测的下表面区域。
+    double maxArea = 0.0;
+    for (const DownCluster& c : clusters) {
+        maxArea = std::max(maxArea, c.area);
+    }
+    const double minArea = std::max(0.25, 0.05 * maxArea);
+    std::size_t added = 0;
+    for (const DownCluster& c : clusters) {
+        if (!(c.area >= minArea) || !(c.cz > 0.0)) {
+            continue;
+        }
+        const double spanX = std::max(1.0e-6, c.maxX - c.minX);
+        const double spanY = std::max(1.0e-6, c.maxY - c.minY);
+        // 足迹来自局部系三角面簇外包，而非与网格无关的固定 40% 规则；内缩以落入真实轮廓。
+        double sectionX = std::max(1.0, 0.40 * spanX);
+        double sectionY = std::max(1.0, 0.40 * spanY);
+        // 近圆/近方轮廓：用较短边约束正方形，避免对角穿出圆柱等足迹。
+        const double shortSpan = std::min(spanX, spanY);
+        if (std::abs(spanX - spanY) <= 0.25 * std::max(spanX, spanY)) {
+            const double side = std::max(1.0, 0.35 * shortSpan);
+            sectionX = side;
+            sectionY = side;
+        }
+        sectionX = std::min(sectionX, std::max(1.0, 0.55 * m_part->localBox.sizeX()));
+        sectionY = std::min(sectionY, std::max(1.0, 0.55 * m_part->localBox.sizeY()));
+
+        // 将截面钳进夹具局部盒，避免变形偏移后顶角略越 AABB（圆柱测例 1e-3 公差）。
+        const double inset = 0.05;
+        const double loX = m_part->localBox.min.x + inset;
+        const double hiX = m_part->localBox.max.x - inset;
+        const double loY = m_part->localBox.min.y + inset;
+        const double hiY = m_part->localBox.max.y - inset;
+        double cx = std::min(std::max(c.cx, loX), hiX);
+        double cy = std::min(std::max(c.cy, loY), hiY);
+        double halfX = 0.5 * sectionX;
+        double halfY = 0.5 * sectionY;
+        halfX = std::min({halfX, cx - loX, hiX - cx});
+        halfY = std::min({halfY, cy - loY, hiY - cy});
+        if (!(halfX >= 0.5) || !(halfY >= 0.5)) {
+            continue;
+        }
+        sectionX = 2.0 * halfX;
+        sectionY = 2.0 * halfY;
+
+        // 顶面贴近底 zmin（方案 S 附着带）；平面位置仍由三角面簇决定。
+        const double height = zmin;
+
+        const layout::Vec3Mm localCenter = {cx, cy, m_part->localBox.min.z};
+        const layout::Vec3Mm worldCenter = layout::transformLocalPointYaw(localCenter, m_part->pose);
+
+        layout::RigidPoseMm supportPose;
+        supportPose.yawRadians = yaw;
+        const double lx = 0.5 * sectionX;
+        const double ly = 0.5 * sectionY;
+        supportPose.translation.x = worldCenter.x - cYaw * lx + sYaw * ly;
+        supportPose.translation.y = worldCenter.y - sYaw * lx - cYaw * ly;
+        supportPose.translation.z = 0.0;
+
+        SupportDefinition support;
+        support.id = "sup-" + std::to_string(m_nextId++);
+        support.localBox = layout::makeBoxFromOrigin(sectionX, sectionY, height);
+        support.pose = supportPose;
+        support.suppressed = false;
+        m_supports.push_back(std::move(support));
+        ++added;
+    }
+    if (added == 0) {
+        m_meshGenerateFailed = true;
+        return 0;
+    }
+    m_meshDriven = true;
+    m_meshGenerateFailed = false;
+    return added;
 }
 
 std::size_t SupportPlan::generateEditableSupports() {
@@ -268,6 +606,13 @@ SupportCheckResult SupportPlan::check() const {
         result.message = "缺少已放置零件夹具";
         return result;
     }
+    if (m_meshGenerateFailed) {
+        SupportCheckResult result;
+        result.status = SupportCheckStatus::FootprintFailed;
+        result.message = "补偿实体网格化失败或无可用下表面三角面，拒绝回退规则棱柱;"
+                         "not-real-compensation-mesh-support";
+        return result;
+    }
     if (m_rejectedNonPlanarBottom) {
         SupportCheckResult result;
         result.status = SupportCheckStatus::NonPlanarBottom;
@@ -275,7 +620,7 @@ SupportCheckResult SupportPlan::check() const {
         return result;
     }
     const TopoDS_Shape* fp = hasPlacedFixtureShapeMm() ? &m_placedShapeMm : nullptr;
-    return checkSupports(deviceId(), *m_part, m_supports, fp);
+    return checkSupports(deviceId(), *m_part, m_supports, fp, m_meshDriven);
 }
 
 std::vector<std::uint8_t> SupportPlan::serializeForSave() const {
@@ -289,9 +634,15 @@ std::vector<std::uint8_t> SupportPlan::serializeForSave() const {
     } else {
         out << "contact=synthetic-world-aabb-prism\n";
     }
-    if (m_loftBodyContact) {
-        out << "loft-body-contact;not-real-compensation-mesh-support;"
-               "contact-loft-outline-not-loft-world-aabb\n";
+    if (m_meshDriven) {
+        out << kRealCompensationMeshSupportMin << ";" << kCompensationSolidMeshDriven
+            << ";not-calibrated;not-compensation-effect;"
+               "not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready\n";
+    } else if (m_loftBodyContact) {
+        out << "loft-body-contact;" << kNotRealCompensationMeshSupport
+            << ";contact-loft-outline-not-loft-world-aabb\n";
+    } else if (m_meshGenerateFailed || hasPlacedFixtureShapeMm()) {
+        out << kNotRealCompensationMeshSupport << "\n";
     }
     if (m_part.has_value()) {
         out << "fixture_part id=" << m_part->id << "\n";

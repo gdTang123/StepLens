@@ -6,8 +6,10 @@
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <Bnd_Box.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopAbs.hxx>
@@ -15,6 +17,7 @@
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
@@ -186,11 +189,37 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
     return classifier.State() == TopAbs_IN;
 }
 
+// 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
+bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const TopoDS_Shape& solid,
+                                     double maxDistMm) {
+    const layout::Vec3Mm locals[5] = {
+        {support.localBox.min.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.max.y, support.localBox.max.z},
+        {support.localBox.min.x, support.localBox.max.y, support.localBox.max.z},
+        {0.5 * (support.localBox.min.x + support.localBox.max.x),
+         0.5 * (support.localBox.min.y + support.localBox.max.y), support.localBox.max.z},
+    };
+    for (const auto& local : locals) {
+        const auto w = layout::transformLocalPointYaw(local, support.pose);
+        const TopoDS_Vertex vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(w.x, w.y, w.z)).Vertex();
+        BRepExtrema_DistShapeShape dist(vertex, solid);
+        dist.Perform();
+        if (!dist.IsDone() || dist.NbSolution() < 1) {
+            return false;
+        }
+        if (dist.Value() > maxDistMm + 1.0e-6) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                  const std::vector<SupportDefinition>& supports,
-                                 const TopoDS_Shape* footprintShapeMm) {
+                                 const TopoDS_Shape* footprintShapeMm, bool compensationMeshDriven) {
     SupportCheckResult result;
     if (deviceId != ProcessWindowRecord::device()) {
         result.status = SupportCheckStatus::WrongDevice;
@@ -287,6 +316,13 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
                                                   footprintFaces)) {
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
+                return result;
+            }
+        }
+        if (compensationMeshDriven && footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
+            if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {
+                result.status = SupportCheckStatus::FootprintFailed;
+                result.message = "支撑顶面未贴合补偿实体下表面三角面（网格驱动贴合失败）";
                 return result;
             }
         }

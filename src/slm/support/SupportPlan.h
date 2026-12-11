@@ -43,10 +43,20 @@ public:
     // 近平面底面检测失败时，generate 返回 0 且 check 拒绝导出。
     [[nodiscard]] bool lastGenerateRejectedNonPlanarBottom() const noexcept;
 
+    // 方案 Q：最近一次 generateFromCompensationMesh 是否由补偿网格下表面驱动成功。
+    [[nodiscard]] bool lastGenerateMeshDriven() const noexcept;
+    // 网格化失败/无下表面三角面等：不得回退规则棱柱，check 拒绝导出。
+    [[nodiscard]] bool lastGenerateMeshFailed() const noexcept;
+
     // 在夹具底面 z>0 时生成至少一组可编辑支撑棱柱（底板 z=0 → 零件底面）。
     // 有形体：按局部足迹 40% + 零件偏航面接触；无形体：世界 AABB 40% 偏航 0（合成对照）。
     // 返回生成条数；底面不抬离或底面不可接触时返回 0。
+    // 注意：opened 第二遍不得把近平面拒绝静默当作网格驱动成功；应走 generateFromCompensationMesh。
     [[nodiscard]] std::size_t generateEditableSupports();
+
+    // 方案 Q：对已摆放补偿实体离散三角化，按下表面朝下三角面聚类布置可编辑棱柱。
+    // 成功置 meshDriven；失败返回 0 且不回退单根 40% 规则棱柱。
+    [[nodiscard]] std::size_t generateFromCompensationMesh();
 
     [[nodiscard]] std::size_t supportCount() const noexcept;
     [[nodiscard]] const std::vector<SupportDefinition>& supports() const noexcept;
@@ -82,6 +92,8 @@ private:
     TopoDS_Shape m_placedShapeMm;
     bool m_loftBodyContact = false;
     bool m_rejectedNonPlanarBottom = false;
+    bool m_meshDriven = false;
+    bool m_meshGenerateFailed = false;
     std::vector<SupportDefinition> m_supports;
     std::size_t m_nextId = 1;
 };

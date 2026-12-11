@@ -36,8 +36,10 @@ struct SupportCheckResult {
 
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
 // footprintShape 非空时：支撑顶面 XY 必须落在形体水平底面轮廓内（不得靠世界 AABB 底面矩形过闸）。
+// compensationMeshDriven=true：额外校核顶面到补偿实体表面的贴合；近底轮廓仍作方案 S 足迹闸。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                                const std::vector<SupportDefinition>& supports,
-                                               const TopoDS_Shape* footprintShapeMm = nullptr);
+                                               const TopoDS_Shape* footprintShapeMm = nullptr,
+                                               bool compensationMeshDriven = false);
 
 } // namespace steplens::slm::support

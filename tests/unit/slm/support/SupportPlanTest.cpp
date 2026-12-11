@@ -5,16 +5,21 @@
 #include "slm/support/SupportPlan.h"
 #include "slm/support/SupportTypes.h"
 
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <Bnd_Box.hxx>
 #include <TopoDS_Shape.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -41,6 +46,37 @@ TopoDS_Shape elevatedBoxSolidMm(double sx, double sy, double sz, double tx, doub
     toWorld.SetTranslation(gp_Vec(tx, ty, tz));
     BRepBuilderAPI_Transform xform(local, toWorld, Standard_True);
     return xform.Shape();
+}
+
+TopoDS_Shape translateShapeMm(const TopoDS_Shape& local, double tx, double ty, double tz) {
+    gp_Trsf toWorld;
+    toWorld.SetTranslation(gp_Vec(tx, ty, tz));
+    BRepBuilderAPI_Transform xform(local, toWorld, Standard_True);
+    return xform.Shape();
+}
+
+// 与 40×20×10 实心盒同外包，但近底为两分离垫块（下表面网格不同）。
+TopoDS_Shape twoPadBridgeLocalMm() {
+    const TopoDS_Shape left = BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape();
+    gp_Trsf rightMove;
+    rightMove.SetTranslation(gp_Vec(30.0, 0.0, 0.0));
+    BRepBuilderAPI_Transform rightX(BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape(), rightMove, Standard_True);
+    gp_Trsf bridgeMove;
+    bridgeMove.SetTranslation(gp_Vec(0.0, 0.0, 6.0));
+    BRepBuilderAPI_Transform bridgeX(BRepPrimAPI_MakeBox(40.0, 20.0, 4.0).Shape(), bridgeMove, Standard_True);
+    BRepAlgoAPI_Fuse fusePads(left, rightX.Shape());
+    fusePads.Build();
+    BRepAlgoAPI_Fuse fuseAll(fusePads.Shape(), bridgeX.Shape());
+    fuseAll.Build();
+    return fuseAll.Shape();
+}
+
+void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* zmin, double* xmax,
+                 double* ymax, double* zmax) {
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box);
+    box.SetGap(0.0);
+    box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
 }
 
 } // namespace
@@ -203,6 +239,126 @@ TEST(SlmSupportPlan, RejectsEnvelopeOverflowAndTopFullZ420) {
     result = overXy.check();
     EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::EnvelopeFailed);
     EXPECT_FALSE(result.mayExport());
+}
+
+TEST(SlmSupportPlan, CompensationMeshSameAabbDifferentBottomYieldsDifferentSupports) {
+    const double tx = 80.0;
+    const double ty = 90.0;
+    const double tz = 15.0;
+    const TopoDS_Shape solidBox = elevatedBoxSolidMm(40.0, 20.0, 10.0, tx, ty, tz);
+    const TopoDS_Shape twoPad = translateShapeMm(twoPadBridgeLocalMm(), tx, ty, tz);
+
+    double bx0 = 0, by0 = 0, bz0 = 0, bx1 = 0, by1 = 0, bz1 = 0;
+    double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
+    aabbOfShape(solidBox, &bx0, &by0, &bz0, &bx1, &by1, &bz1);
+    aabbOfShape(twoPad, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    EXPECT_NEAR(bx0, px0, 1.0e-3);
+    EXPECT_NEAR(by0, py0, 1.0e-3);
+    EXPECT_NEAR(bz0, pz0, 1.0e-3);
+    EXPECT_NEAR(bx1, px1, 1.0e-3);
+    EXPECT_NEAR(by1, py1, 1.0e-3);
+    EXPECT_NEAR(bz1, pz1, 1.0e-3);
+
+    auto partFor = [&](const TopoDS_Shape& shape, const char* id) {
+        double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+        aabbOfShape(shape, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+        steplens::slm::layout::PlacedPart part;
+        part.id = id;
+        part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+        part.pose.translation = {xmin, ymin, zmin};
+        part.pose.yawRadians = 0.0;
+        return part;
+    };
+
+    steplens::slm::support::SupportPlan boxPlan;
+    boxPlan.setFixturePart(partFor(solidBox, "box"));
+    boxPlan.setPlacedFixtureShapeMm(solidBox);
+    ASSERT_GE(boxPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(boxPlan.lastGenerateMeshDriven());
+    EXPECT_FALSE(boxPlan.lastGenerateMeshFailed());
+
+    steplens::slm::support::SupportPlan padPlan;
+    padPlan.setFixturePart(partFor(twoPad, "pads"));
+    padPlan.setPlacedFixtureShapeMm(twoPad);
+    ASSERT_GE(padPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(padPlan.lastGenerateMeshDriven());
+
+    // 旧规则棱柱对 AABB 相近形体不敏感：均为单根。
+    steplens::slm::support::SupportPlan boxRule;
+    boxRule.setFixturePart(partFor(solidBox, "box-rule"));
+    boxRule.setPlacedFixtureShapeMm(solidBox);
+    ASSERT_EQ(boxRule.generateEditableSupports(), 1u);
+    steplens::slm::support::SupportPlan padRule;
+    padRule.setFixturePart(partFor(twoPad, "pads-rule"));
+    padRule.setPlacedFixtureShapeMm(twoPad);
+    // 近底非单连通近平面时规则路径可能拒绝；若成功也仍是单根 40% 棱柱。
+    const std::size_t padRuleCount = padRule.generateEditableSupports();
+    if (padRuleCount > 0) {
+        EXPECT_EQ(padRuleCount, 1u);
+        EXPECT_EQ(boxRule.supportCount(), padRule.supportCount());
+    }
+
+    const auto& boxSup = boxPlan.exportableSupports();
+    const auto& padSup = padPlan.exportableSupports();
+    ASSERT_FALSE(boxSup.empty());
+    ASSERT_FALSE(padSup.empty());
+    bool different = boxSup.size() != padSup.size();
+    if (!different) {
+        const auto bw = steplens::slm::support::worldAabbOf(boxSup.front());
+        const auto pw = steplens::slm::support::worldAabbOf(padSup.front());
+        const double bcx = 0.5 * (bw.min.x + bw.max.x);
+        const double bcy = 0.5 * (bw.min.y + bw.max.y);
+        const double pcx = 0.5 * (pw.min.x + pw.max.x);
+        const double pcy = 0.5 * (pw.min.y + pw.max.y);
+        different = std::abs(bcx - pcx) > 2.0 || std::abs(bcy - pcy) > 2.0 ||
+                    std::abs(bw.sizeX() - pw.sizeX()) > 2.0 || std::abs(bw.sizeY() - pw.sizeY()) > 2.0;
+    }
+    EXPECT_TRUE(different) << "mesh-driven supports must differ for same AABB / different bottom mesh";
+    EXPECT_GE(padSup.size(), 2u) << "two-pad bottom mesh should yield multiple supports";
+
+    EXPECT_TRUE(boxPlan.check().mayExport()) << boxPlan.check().message;
+    EXPECT_TRUE(padPlan.check().mayExport()) << padPlan.check().message;
+
+    const auto boxBytes = boxPlan.serializeForSave();
+    const std::string boxText(boxBytes.begin(), boxBytes.end());
+    EXPECT_NE(boxText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(boxText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos);
+    EXPECT_NE(boxText.find("not-calibrated"), std::string::npos);
+    EXPECT_NE(boxText.find("not-compensation-effect"), std::string::npos);
+    EXPECT_NE(boxText.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    EXPECT_NE(boxText.find("not-machine-ready"), std::string::npos);
+    EXPECT_EQ(boxText.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
+}
+
+TEST(SlmSupportPlan, CompensationMeshTopAdheresToBottomSurface) {
+    const TopoDS_Shape solid = elevatedBoxSolidMm(30.0, 24.0, 12.0, 70.0, 80.0, 18.0);
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(elevatedBox("mesh-adhere", 30.0, 24.0, 12.0, 70.0, 80.0, 18.0));
+    plan.setPlacedFixtureShapeMm(solid);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    const auto checked = plan.check();
+    EXPECT_TRUE(checked.mayExport()) << checked.message;
+    for (const auto& support : plan.exportableSupports()) {
+        const auto world = steplens::slm::support::worldAabbOf(support);
+        EXPECT_NEAR(world.max.z, 18.0, steplens::slm::support::kAttachmentBandMm + 1.0e-3);
+        EXPECT_GT(world.min.z, -1.0e-9);
+    }
+}
+
+TEST(SlmSupportPlan, CompensationMeshFailureKeepsNegativeMarker) {
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(elevatedBox("mesh-fail", 20.0, 20.0, 10.0, 40.0, 50.0, 12.0));
+    // 空形体：网格化失败，不得写正向标记，须保留否定串。
+    plan.setPlacedFixtureShapeMm(TopoDS_Shape());
+    EXPECT_EQ(plan.generateFromCompensationMesh(), 0u);
+    EXPECT_FALSE(plan.lastGenerateMeshDriven());
+    EXPECT_TRUE(plan.lastGenerateMeshFailed());
+    EXPECT_FALSE(plan.check().mayExport());
+    const auto bytes = plan.serializeForSave();
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_EQ(text.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
 }
 
 TEST(SlmSupportPlan, FailedCheckDoesNotWriteAndSaveKeepsOriginalChecksum) {
