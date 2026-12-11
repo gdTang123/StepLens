@@ -28,6 +28,10 @@ public:
                                                   int mergeDeviceLayers = 10, int probeCount = 9);
 
     [[nodiscard]] bool shapeAwareConfigured() const noexcept;
+    // 建造+释放均已由网格自由度解出时为 true；网格仅建成或悬臂回退时为 false。
+    [[nodiscard]] bool realMeshTwoPassMin() const noexcept;
+    [[nodiscard]] bool meshDofBuildSolved() const noexcept;
+    [[nodiscard]] bool meshDofReleaseSolved() const noexcept;
     [[nodiscard]] const std::string& lastConfigRejectReason() const noexcept;
 
     // 软件门试验张量（收缩型、允许各向异性）。不是已校准 FS421M+TC4 参数。

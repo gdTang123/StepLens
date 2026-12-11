@@ -1,7 +1,8 @@
 add_executable(steplens_slm_deform_tests
     DeformPredictionTest.cpp
     ShapeAwareDeformTest.cpp
-    SurfaceInverseSolidTest.cpp)
+    SurfaceInverseSolidTest.cpp
+    RealMeshTwoPassMinTest.cpp)
 target_include_directories(steplens_slm_deform_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(steplens_slm_deform_tests PRIVATE
     steplens::slm_deform

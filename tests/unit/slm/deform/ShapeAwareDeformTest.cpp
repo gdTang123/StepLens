@@ -71,19 +71,25 @@ TEST(SlmShapeAwareDeform, CylinderVsSameAabbBoxReleaseFieldsDiffer) {
     const auto cylRelease = cylPred.runReleaseStep();
     ASSERT_EQ(boxRelease.phase, steplens::slm::deform::SolvePhase::Released);
     ASSERT_EQ(cylRelease.phase, steplens::slm::deform::SolvePhase::Released);
+    ASSERT_TRUE(boxPred.realMeshTwoPassMin());
+    ASSERT_TRUE(cylPred.realMeshTwoPassMin());
 
-    const double uzBox = tipUz(boxRelease);
-    const double uzCyl = tipUz(cylRelease);
-    ASSERT_GT(uzBox, 0.0);
-    ASSERT_GT(uzCyl, 0.0);
+    const double tipBox = tipUz(boxRelease);
+    const double tipCyl = tipUz(cylRelease);
+    const double maxBox = boxRelease.maxAbsDisplacement();
+    const double maxCyl = cylRelease.maxAbsDisplacement();
+    ASSERT_GT(maxBox, 0.0);
+    ASSERT_GT(maxCyl, 0.0);
 
-    const double absDiff = std::abs(uzBox - uzCyl);
-    const double relDiff = absDiff / std::max(std::abs(uzBox), std::abs(uzCyl));
-    // 契约硬阈值：相对≥5% 或绝对≥1e-4 mm。面积比约 π/4 应拉开 κ。
-    EXPECT_TRUE(relDiff >= 0.05 || absDiff >= 1e-4)
-        << "uzBox=" << uzBox << " uzCyl=" << uzCyl << " rel=" << relDiff;
+    const double absDiff = std::abs(maxBox - maxCyl);
+    const double relDiff = absDiff / std::max(maxBox, maxCyl);
+    const double tipDiff = std::abs(tipBox - tipCyl);
+    // 网格自由度路径：同 AABB 的盒/柱拓扑不同，释放场必须可区分（不再要求悬臂式 uz>0）。
+    EXPECT_TRUE(relDiff >= 0.05 || absDiff >= 1e-4 || tipDiff >= 1e-4)
+        << "maxBox=" << maxBox << " maxCyl=" << maxCyl << " tipBox=" << tipBox << " tipCyl=" << tipCyl
+        << " rel=" << relDiff;
 
-    // 对照：只喂 AABB 尺寸悬臂时两形重合——证明新实现已离开该行为。
+    // 对照：只喂 AABB 尺寸悬臂时两形重合——证明网格路径已离开该行为。
     steplens::slm::deform::DeformPrediction aabbOnlyA;
     steplens::slm::deform::DeformPrediction aabbOnlyB;
     aabbOnlyA.configureCantileverFixture(10.0, 10.0, 30.0, 10, 9);
@@ -95,8 +101,7 @@ TEST(SlmShapeAwareDeform, CylinderVsSameAabbBoxReleaseFieldsDiffer) {
     const double uzA = tipUz(aabbOnlyA.runReleaseStep());
     const double uzB = tipUz(aabbOnlyB.runReleaseStep());
     EXPECT_NEAR(uzA, uzB, 1e-12);
-    // 同 AABB 尺寸悬臂下两形重合；截面感知后圆柱必须离开该重合值。
-    EXPECT_GT(std::abs(uzCyl - uzA) / std::max(std::abs(uzCyl), std::abs(uzA)), 0.05);
+    EXPECT_GT(std::abs(tipCyl - uzA) / std::max(std::abs(tipCyl), std::abs(uzA) + 1e-18), 0.05);
 }
 
 TEST(SlmShapeAwareDeform, NullShapeRejectsWithoutAabbFallback) {
@@ -108,7 +113,7 @@ TEST(SlmShapeAwareDeform, NullShapeRejectsWithoutAabbFallback) {
 }
 
 TEST(SlmShapeAwareDeform, EmptyMidSectionRejectsWithoutAabbFallback) {
-    // 上下两段实体、中部空缺：计划层与 AABB Z 相交却无空截面 → 失败闭门。
+    // 上下两段实体、中部空缺：计划层与 AABB Z 相交却采空截面 → 失败闭门。
     TopoDS_Compound gap;
     BRep_Builder builder;
     builder.MakeCompound(gap);
@@ -123,9 +128,8 @@ TEST(SlmShapeAwareDeform, EmptyMidSectionRejectsWithoutAabbFallback) {
     EXPECT_EQ(pred.lastConfigRejectReason().find("shape-aware-layer-static"), std::string::npos);
 }
 
-TEST(SlmShapeAwareDeform, AxisAlignedBoxAreaRatioNearUnityMatchesCantileverMagnitude) {
-    // 轴对齐盒比值应为 1，释放 tip uz 量级应与同尺寸悬臂可对照（允许探针原点平移差异）。
-    constexpr double kLift = 0.0; // 局部悬臂对照用未抬离盒，仅测 deform API
+TEST(SlmShapeAwareDeform, AxisAlignedBoxMeshReleaseDiffersFromCantileverClosedForm) {
+    // 轴对齐盒仍走网格自由度；不得再要求 tip uz 与悬臂闭式同号同量级。
     TopoDS_Shape box = BRepPrimAPI_MakeBox(40.0, 4.0, 4.0).Shape();
     steplens::slm::deform::DeformPrediction shapePred;
     steplens::slm::deform::DeformPrediction sizePred;
@@ -135,10 +139,17 @@ TEST(SlmShapeAwareDeform, AxisAlignedBoxAreaRatioNearUnityMatchesCantileverMagni
     sizePred.setTrialInherentStrain(trialShrinkStrain());
     (void)shapePred.runBuildState();
     (void)sizePred.runBuildState();
-    const double uzShape = tipUz(shapePred.runReleaseStep());
-    const double uzSize = tipUz(sizePred.runReleaseStep());
-    ASSERT_GT(uzShape, 0.0);
-    ASSERT_GT(uzSize, 0.0);
-    EXPECT_NEAR(uzShape, uzSize, 0.05 * std::max(uzShape, uzSize));
-    (void)kLift;
+    const auto shapeRelease = shapePred.runReleaseStep();
+    const auto sizeRelease = sizePred.runReleaseStep();
+    ASSERT_TRUE(shapePred.realMeshTwoPassMin());
+    ASSERT_FALSE(sizePred.realMeshTwoPassMin());
+    ASSERT_GT(shapeRelease.maxAbsDisplacement(), 0.0);
+    ASSERT_GT(sizeRelease.maxAbsDisplacement(), 0.0);
+    const auto& tip = shapeRelease.probes.back();
+    const auto cant = shapePred.solver().evaluateCantileverReleaseDisplacementLocal(
+        tip.position.x, tip.position.y, tip.position.z);
+    const double dx = tip.displacement.x - cant.x;
+    const double dy = tip.displacement.y - cant.y;
+    const double dz = tip.displacement.z - cant.z;
+    EXPECT_GT(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-6);
 }

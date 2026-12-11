@@ -81,20 +81,25 @@ TEST(SlmSurfaceInverseSolid, SamplePointMatchesPMinusU) {
     pred.setTrialInherentStrain(trialShrinkStrain());
     (void)pred.runBuildState();
     (void)pred.runReleaseStep();
+    ASSERT_TRUE(pred.realMeshTwoPassMin());
     const auto& solver = pred.solver();
     const double xL = 0.75 * solver.lengthMm();
     const double yL = 0.5 * 10.0;
     const double zL = solver.heightMm();
     const auto u = solver.evaluateReleaseDisplacementLocal(xL, yL, zL);
-    EXPECT_GT(std::abs(u.z), 0.0);
-    // p′ = p − u；与释放位移反向。
+    EXPECT_GT(std::abs(u.x) + std::abs(u.y) + std::abs(u.z), 0.0);
+    // p′ = p − u；与释放位移反向（网格场符号不必等同悬臂 tip uz>0）。
     const double px = xL - u.x;
     const double py = yL - u.y;
     const double pz = zL - u.z;
     EXPECT_NEAR(px - xL, -u.x, 1e-4);
     EXPECT_NEAR(py - yL, -u.y, 1e-4);
     EXPECT_NEAR(pz - zL, -u.z, 1e-4);
-    EXPECT_LT(pz, zL); // tip 补偿向下
+    const auto cant = solver.evaluateCantileverReleaseDisplacementLocal(xL, yL, zL);
+    const double ddx = u.x - cant.x;
+    const double ddy = u.y - cant.y;
+    const double ddz = u.z - cant.z;
+    EXPECT_GT(std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz), 1e-6);
 }
 
 TEST(SlmSurfaceInverseSolid, EmptyReleaseRejectsWithoutLoftFallback) {

@@ -34,6 +34,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace steplens::slm::deform {
@@ -312,6 +314,8 @@ void LayeredInherentStrainSolver::configureCantilever(double lengthMm, double wi
     m_originZ = 0.0;
     m_probeCount = std::max(2, probeCountAlongLength);
     m_shapeAware = false;
+    m_realMeshTwoPassMin = false;
+    clearMeshSolveState();
     m_lastRejectReason.clear();
 
     m_layers.deviceLayerMm = ProcessWindowRecord::layerThicknessMm();
@@ -333,15 +337,56 @@ void LayeredInherentStrainSolver::configureCantilever(double lengthMm, double wi
     }
 }
 
+void LayeredInherentStrainSolver::clearMeshSolveState() {
+    m_meshDofBuildSolved = false;
+    m_meshDofReleaseSolved = false;
+    m_meshBuildU.clear();
+    m_meshReleaseU.clear();
+    m_realMeshTwoPassMin = false;
+}
+
+void LayeredInherentStrainSolver::refreshRealMeshTwoPassFlag() {
+    m_realMeshTwoPassMin = m_meshDofBuildSolved && m_meshDofReleaseSolved;
+}
+
+void LayeredInherentStrainSolver::clearProcessMesh() {
+    m_meshNodes.clear();
+    m_meshEdges.clear();
+    m_meshRingCount = 0;
+    m_meshLayerCount = 0;
+    clearMeshSolveState();
+}
+
 void LayeredInherentStrainSolver::clearPlacedShape() {
     m_placedShapeMm.Nullify();
     m_shapeAware = false;
+    clearProcessMesh();
     m_layerProps.clear();
     m_probeStations.clear();
 }
 
 bool LayeredInherentStrainSolver::shapeAware() const noexcept {
     return m_shapeAware;
+}
+
+bool LayeredInherentStrainSolver::realMeshTwoPassMin() const noexcept {
+    return m_realMeshTwoPassMin;
+}
+
+bool LayeredInherentStrainSolver::meshDofBuildSolved() const noexcept {
+    return m_meshDofBuildSolved;
+}
+
+bool LayeredInherentStrainSolver::meshDofReleaseSolved() const noexcept {
+    return m_meshDofReleaseSolved;
+}
+
+std::size_t LayeredInherentStrainSolver::meshNodeCount() const noexcept {
+    return m_meshNodes.size();
+}
+
+std::size_t LayeredInherentStrainSolver::meshEdgeCount() const noexcept {
+    return m_meshEdges.size();
 }
 
 const std::string& LayeredInherentStrainSolver::lastRejectReason() const noexcept {
@@ -411,7 +456,14 @@ bool LayeredInherentStrainSolver::configureFromPlacedShapeMm(const TopoDS_Shape&
         return fail(layerFail.c_str());
     }
 
+    std::string meshFail;
+    if (!rebuildLayeredProcessMesh(&meshFail)) {
+        return fail(meshFail.c_str());
+    }
+
     m_shapeAware = true;
+    // 仅拓扑建成：不得在此处置 real-mesh-two-pass-min；须待网格自由度求解成功。
+    clearMeshSolveState();
     m_lastRejectReason.clear();
     if (rejectReason != nullptr) {
         rejectReason->clear();
@@ -484,8 +536,119 @@ bool LayeredInherentStrainSolver::rebuildShapeLayerProps(std::string* rejectReas
     return true;
 }
 
+bool LayeredInherentStrainSolver::rebuildLayeredProcessMesh(std::string* rejectReason) {
+    clearProcessMesh();
+    auto fail = [&](const char* reason) {
+        clearProcessMesh();
+        if (rejectReason != nullptr) {
+            *rejectReason = reason;
+        }
+        return false;
+    };
+    if (m_placedShapeMm.IsNull() || m_layerProps.empty()) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;empty-layer-props");
+    }
+
+    constexpr int kRingCount = 24;
+    // 稠密消元：计算层过多时对网格层抽样，保证 DOF 可解且保留底层与顶层。
+    constexpr int kMaxMeshLayers = 16;
+    const int layerCount = static_cast<int>(m_layerProps.size());
+    if (layerCount < 2) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;too-few-mesh-layers");
+    }
+    std::vector<int> layerIndex;
+    layerIndex.reserve(static_cast<std::size_t>(std::min(layerCount, kMaxMeshLayers)));
+    if (layerCount <= kMaxMeshLayers) {
+        for (int k = 0; k < layerCount; ++k) {
+            layerIndex.push_back(k);
+        }
+    } else {
+        const int stride = std::max(1, (layerCount - 1) / (kMaxMeshLayers - 1));
+        for (int k = 0; k < layerCount; k += stride) {
+            layerIndex.push_back(k);
+            if (static_cast<int>(layerIndex.size()) == kMaxMeshLayers - 1) {
+                break;
+            }
+        }
+        if (layerIndex.back() != layerCount - 1) {
+            layerIndex.push_back(layerCount - 1);
+        }
+    }
+
+    std::vector<std::vector<gp_Pnt>> rings;
+    rings.reserve(layerIndex.size());
+    for (int propIndex : layerIndex) {
+        const LayerSectionProps& props = m_layerProps[static_cast<std::size_t>(propIndex)];
+        if (!props.valid) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;invalid-layer");
+        }
+        TopoDS_Wire sectionWire;
+        if (!largestSectionWireAtZ(m_placedShapeMm, props.zMid, &sectionWire)) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;section-wire-empty");
+        }
+        std::vector<gp_Pnt> worldPts;
+        if (!discretizeWirePoints(sectionWire, kRingCount, &worldPts) ||
+            static_cast<int>(worldPts.size()) != kRingCount) {
+            return fail("mesh-build-failed;not-aabb-size-fallback;ring-discretize-failed");
+        }
+        rings.push_back(std::move(worldPts));
+    }
+    if (rings.size() < 2) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;too-few-mesh-layers");
+    }
+
+    m_meshRingCount = kRingCount;
+    m_meshLayerCount = static_cast<int>(rings.size());
+    m_meshNodes.reserve(static_cast<std::size_t>(m_meshLayerCount * m_meshRingCount));
+    for (int k = 0; k < m_meshLayerCount; ++k) {
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            const gp_Pnt& wp = rings[static_cast<std::size_t>(k)][static_cast<std::size_t>(r)];
+            MeshNode node;
+            node.x = wp.X() - m_originX;
+            node.y = wp.Y() - m_originY;
+            node.z = wp.Z() - m_originZ;
+            node.layer = k;
+            node.ring = r;
+            if (!(node.z >= -1e-6) || !(node.z <= m_heightMm + 1e-3)) {
+                return fail("mesh-build-failed;not-aabb-size-fallback;node-z-out-of-range");
+            }
+            m_meshNodes.push_back(node);
+        }
+    }
+
+    // 同层环边 + 同层跨弦（环三角化）+ 层间柱边 + 双向斜撑；边进入刚度装配。
+    m_meshEdges.reserve(static_cast<std::size_t>(m_meshLayerCount * m_meshRingCount * 5));
+    for (int k = 0; k < m_meshLayerCount; ++k) {
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            const int i0 = k * m_meshRingCount + r;
+            const int i1 = k * m_meshRingCount + ((r + 1) % m_meshRingCount);
+            const int i2 = k * m_meshRingCount + ((r + 2) % m_meshRingCount);
+            m_meshEdges.push_back(MeshEdge{i0, i1});
+            m_meshEdges.push_back(MeshEdge{i0, i2});
+            if (k + 1 < m_meshLayerCount) {
+                const int iUp = (k + 1) * m_meshRingCount + r;
+                const int iBraceFwd = (k + 1) * m_meshRingCount + ((r + 1) % m_meshRingCount);
+                const int iBraceBack =
+                    (k + 1) * m_meshRingCount + ((r + m_meshRingCount - 1) % m_meshRingCount);
+                m_meshEdges.push_back(MeshEdge{i0, iUp});
+                m_meshEdges.push_back(MeshEdge{i0, iBraceFwd});
+                m_meshEdges.push_back(MeshEdge{i0, iBraceBack});
+            }
+        }
+    }
+
+    if (m_meshNodes.size() < 8 || m_meshEdges.empty()) {
+        return fail("mesh-build-failed;not-aabb-size-fallback;degenerate-mesh");
+    }
+    if (rejectReason != nullptr) {
+        rejectReason->clear();
+    }
+    return true;
+}
+
 void LayeredInherentStrainSolver::setInherentStrain(InherentStrain strain) {
     m_strain = strain;
+    clearMeshSolveState();
 }
 
 const InherentStrain& LayeredInherentStrainSolver::inherentStrain() const noexcept {
@@ -516,13 +679,87 @@ double LayeredInherentStrainSolver::originZMm() const noexcept {
     return m_originZ;
 }
 
-Vec3Mm LayeredInherentStrainSolver::evaluateReleaseDisplacementLocal(double xLocalMm, double yLocalMm,
-                                                                     double zLocalMm) const {
+Vec3Mm LayeredInherentStrainSolver::evaluateCantileverReleaseDisplacementLocal(double xLocalMm,
+                                                                               double yLocalMm,
+                                                                               double zLocalMm) const {
     (void)yLocalMm;
     (void)zLocalMm;
     const double kappa = releaseCurvaturePerMm();
     const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
     return Vec3Mm{axial * xLocalMm, 0.0, 0.5 * kappa * xLocalMm * xLocalMm};
+}
+
+Vec3Mm LayeredInherentStrainSolver::interpolateMeshDisplacement(const std::vector<Vec3Mm>& field,
+                                                                double xLocalMm, double yLocalMm,
+                                                                double zLocalMm) const {
+    if (field.size() != m_meshNodes.size() || m_meshNodes.empty()) {
+        return {};
+    }
+    // 同层环上按 XY 距离反比加权；再在夹住 z 的两层之间线性插值。
+    auto layerWeights = [&](int layer, double* ux, double* uy, double* uz, double* wSum) {
+        *ux = *uy = *uz = *wSum = 0.0;
+        if (layer < 0 || layer >= m_meshLayerCount) {
+            return;
+        }
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            const int idx = layer * m_meshRingCount + r;
+            const MeshNode& n = m_meshNodes[static_cast<std::size_t>(idx)];
+            const double dx = n.x - xLocalMm;
+            const double dy = n.y - yLocalMm;
+            const double d2 = dx * dx + dy * dy;
+            const double w = 1.0 / std::max(d2, 1.0e-12);
+            const Vec3Mm& u = field[static_cast<std::size_t>(idx)];
+            *ux += w * u.x;
+            *uy += w * u.y;
+            *uz += w * u.z;
+            *wSum += w;
+        }
+        if (*wSum > 0.0) {
+            *ux /= *wSum;
+            *uy /= *wSum;
+            *uz /= *wSum;
+        }
+    };
+
+    int lo = 0;
+    int hi = m_meshLayerCount - 1;
+    for (int k = 0; k < m_meshLayerCount; ++k) {
+        const double z = m_meshNodes[static_cast<std::size_t>(k * m_meshRingCount)].z;
+        if (z <= zLocalMm) {
+            lo = k;
+        }
+        if (z >= zLocalMm) {
+            hi = k;
+            break;
+        }
+    }
+    double ux0 = 0.0;
+    double uy0 = 0.0;
+    double uz0 = 0.0;
+    double w0 = 0.0;
+    double ux1 = 0.0;
+    double uy1 = 0.0;
+    double uz1 = 0.0;
+    double w1 = 0.0;
+    layerWeights(lo, &ux0, &uy0, &uz0, &w0);
+    if (hi == lo) {
+        return Vec3Mm{ux0, uy0, uz0};
+    }
+    layerWeights(hi, &ux1, &uy1, &uz1, &w1);
+    const double z0 = m_meshNodes[static_cast<std::size_t>(lo * m_meshRingCount)].z;
+    const double z1 = m_meshNodes[static_cast<std::size_t>(hi * m_meshRingCount)].z;
+    const double denom = z1 - z0;
+    const double t = (std::abs(denom) > 1e-12) ? (zLocalMm - z0) / denom : 0.0;
+    const double tc = std::min(1.0, std::max(0.0, t));
+    return Vec3Mm{ux0 * (1.0 - tc) + ux1 * tc, uy0 * (1.0 - tc) + uy1 * tc, uz0 * (1.0 - tc) + uz1 * tc};
+}
+
+Vec3Mm LayeredInherentStrainSolver::evaluateReleaseDisplacementLocal(double xLocalMm, double yLocalMm,
+                                                                     double zLocalMm) const {
+    if (m_meshDofReleaseSolved && m_meshReleaseU.size() == m_meshNodes.size()) {
+        return interpolateMeshDisplacement(m_meshReleaseU, xLocalMm, yLocalMm, zLocalMm);
+    }
+    return evaluateCantileverReleaseDisplacementLocal(xLocalMm, yLocalMm, zLocalMm);
 }
 
 TopoDS_Shape LayeredInherentStrainSolver::buildLayeredSectionInverseSolidMm(std::string* rejectReason) const {
@@ -814,21 +1051,363 @@ DisplacementField LayeredInherentStrainSolver::sampleField(SolvePhase phase, dou
     return field;
 }
 
-DisplacementField LayeredInherentStrainSolver::solveBuildState() const {
+bool LayeredInherentStrainSolver::assembleAndSolveTruss(const std::vector<char>& nodeActive,
+                                                        const std::vector<char>& edgeHasStrain,
+                                                        const std::vector<char>& nodeFixed,
+                                                        std::vector<double>* uDofOut) const {
+    if (uDofOut == nullptr || m_meshNodes.empty() || m_meshEdges.empty()) {
+        return false;
+    }
+    const int nNodes = static_cast<int>(m_meshNodes.size());
+    if (static_cast<int>(nodeActive.size()) != nNodes || static_cast<int>(nodeFixed.size()) != nNodes ||
+        edgeHasStrain.size() != m_meshEdges.size()) {
+        return false;
+    }
+
+    std::vector<int> freeOfDof(static_cast<std::size_t>(nNodes * 3), -1);
+    std::vector<int> dofOfFree;
+    dofOfFree.reserve(static_cast<std::size_t>(nNodes * 3));
+    for (int i = 0; i < nNodes; ++i) {
+        if (!nodeActive[static_cast<std::size_t>(i)]) {
+            continue;
+        }
+        if (nodeFixed[static_cast<std::size_t>(i)]) {
+            continue;
+        }
+        for (int c = 0; c < 3; ++c) {
+            const int dof = i * 3 + c;
+            freeOfDof[static_cast<std::size_t>(dof)] = static_cast<int>(dofOfFree.size());
+            dofOfFree.push_back(dof);
+        }
+    }
+    const int nFree = static_cast<int>(dofOfFree.size());
+    if (nFree <= 0) {
+        uDofOut->assign(static_cast<std::size_t>(nNodes * 3), 0.0);
+        return true;
+    }
+
+    std::vector<double> K(static_cast<std::size_t>(nFree) * static_cast<std::size_t>(nFree), 0.0);
+    std::vector<double> F(static_cast<std::size_t>(nFree), 0.0);
+    auto addK = [&](int dofI, int dofJ, double v) {
+        const int fi = freeOfDof[static_cast<std::size_t>(dofI)];
+        const int fj = freeOfDof[static_cast<std::size_t>(dofJ)];
+        if (fi < 0 || fj < 0) {
+            return;
+        }
+        K[static_cast<std::size_t>(fi) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(fj)] += v;
+    };
+    auto addF = [&](int dof, double v) {
+        const int f = freeOfDof[static_cast<std::size_t>(dof)];
+        if (f < 0) {
+            return;
+        }
+        F[static_cast<std::size_t>(f)] += v;
+    };
+
+    constexpr double kEA = 1.0;
+    // 数值正则：抑制纯桁架残余刚体/机构模态导致的主元失败（相对 EA=1 可忽略）。
+    constexpr double kDiagReg = 1.0e-9;
+    for (int i = 0; i < nFree; ++i) {
+        K[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(i)] +=
+            kDiagReg;
+    }
+    for (std::size_t e = 0; e < m_meshEdges.size(); ++e) {
+        const MeshEdge& edge = m_meshEdges[e];
+        if (!nodeActive[static_cast<std::size_t>(edge.a)] || !nodeActive[static_cast<std::size_t>(edge.b)]) {
+            continue;
+        }
+        const MeshNode& na = m_meshNodes[static_cast<std::size_t>(edge.a)];
+        const MeshNode& nb = m_meshNodes[static_cast<std::size_t>(edge.b)];
+        const double dx = nb.x - na.x;
+        const double dy = nb.y - na.y;
+        const double dz = nb.z - na.z;
+        const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!(len > 1e-12)) {
+            continue;
+        }
+        const double nx = dx / len;
+        const double ny = dy / len;
+        const double nz = dz / len;
+        const double ke = kEA / len;
+        const double n[3] = {nx, ny, nz};
+        const int da = edge.a * 3;
+        const int db = edge.b * 3;
+        // Ke = (EA/L) a a^T, a = [-n; n]
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                const double cij = ke * n[i] * n[j];
+                addK(da + i, da + j, cij);
+                addK(db + i, db + j, cij);
+                addK(da + i, db + j, -cij);
+                addK(db + i, da + j, -cij);
+            }
+        }
+        if (edgeHasStrain[e]) {
+            const double epsStar = nx * nx * m_strain.exx + ny * ny * m_strain.eyy + nz * nz * m_strain.ezz;
+            const double fAxial = kEA * epsStar;
+            addF(da + 0, -fAxial * nx);
+            addF(da + 1, -fAxial * ny);
+            addF(da + 2, -fAxial * nz);
+            addF(db + 0, fAxial * nx);
+            addF(db + 1, fAxial * ny);
+            addF(db + 2, fAxial * nz);
+        }
+    }
+
+    // 带主元的稠密高斯消元。
+    std::vector<double> A = K;
+    std::vector<double> b = F;
+    constexpr double kPivotEps = 1e-14;
+    for (int col = 0; col < nFree; ++col) {
+        int pivot = col;
+        double best = std::abs(A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                                 static_cast<std::size_t>(col)]);
+        for (int r = col + 1; r < nFree; ++r) {
+            const double v = std::abs(A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                                        static_cast<std::size_t>(col)]);
+            if (v > best) {
+                best = v;
+                pivot = r;
+            }
+        }
+        if (!(best > kPivotEps)) {
+            return false;
+        }
+        if (pivot != col) {
+            for (int c = col; c < nFree; ++c) {
+                std::swap(A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                            static_cast<std::size_t>(c)],
+                          A[static_cast<std::size_t>(pivot) * static_cast<std::size_t>(nFree) +
+                            static_cast<std::size_t>(c)]);
+            }
+            std::swap(b[static_cast<std::size_t>(col)], b[static_cast<std::size_t>(pivot)]);
+        }
+        const double diag = A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                              static_cast<std::size_t>(col)];
+        for (int r = col + 1; r < nFree; ++r) {
+            const double factor = A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                                    static_cast<std::size_t>(col)] /
+                                  diag;
+            if (factor == 0.0) {
+                continue;
+            }
+            A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(col)] =
+                0.0;
+            for (int c = col + 1; c < nFree; ++c) {
+                A[static_cast<std::size_t>(r) * static_cast<std::size_t>(nFree) +
+                  static_cast<std::size_t>(c)] -=
+                    factor * A[static_cast<std::size_t>(col) * static_cast<std::size_t>(nFree) +
+                               static_cast<std::size_t>(c)];
+            }
+            b[static_cast<std::size_t>(r)] -= factor * b[static_cast<std::size_t>(col)];
+        }
+    }
+
+    std::vector<double> xFree(static_cast<std::size_t>(nFree), 0.0);
+    for (int i = nFree - 1; i >= 0; --i) {
+        double sum = b[static_cast<std::size_t>(i)];
+        for (int c = i + 1; c < nFree; ++c) {
+            sum -= A[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) +
+                     static_cast<std::size_t>(c)] *
+                   xFree[static_cast<std::size_t>(c)];
+        }
+        const double diag =
+            A[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) + static_cast<std::size_t>(i)];
+        if (!(std::abs(diag) > kPivotEps)) {
+            return false;
+        }
+        xFree[static_cast<std::size_t>(i)] = sum / diag;
+        if (!std::isfinite(xFree[static_cast<std::size_t>(i)])) {
+            return false;
+        }
+    }
+
+    // 残差 ||Ku-F|| / max(||F||,1)
+    double fNorm = 0.0;
+    double rNorm = 0.0;
+    for (int i = 0; i < nFree; ++i) {
+        double ku = 0.0;
+        for (int j = 0; j < nFree; ++j) {
+            ku += K[static_cast<std::size_t>(i) * static_cast<std::size_t>(nFree) +
+                    static_cast<std::size_t>(j)] *
+                  xFree[static_cast<std::size_t>(j)];
+        }
+        const double ri = ku - F[static_cast<std::size_t>(i)];
+        rNorm += ri * ri;
+        fNorm += F[static_cast<std::size_t>(i)] * F[static_cast<std::size_t>(i)];
+    }
+    rNorm = std::sqrt(rNorm);
+    fNorm = std::sqrt(fNorm);
+    const double rel = rNorm / std::max(fNorm, 1.0);
+    if (!(rel < 1e-6) || !std::isfinite(rel)) {
+        return false;
+    }
+
+    uDofOut->assign(static_cast<std::size_t>(nNodes * 3), 0.0);
+    for (int i = 0; i < nFree; ++i) {
+        (*uDofOut)[static_cast<std::size_t>(dofOfFree[static_cast<std::size_t>(i)])] =
+            xFree[static_cast<std::size_t>(i)];
+    }
+    return true;
+}
+
+bool LayeredInherentStrainSolver::solveMeshBuildAccumulated(std::vector<Vec3Mm>* uOut) {
+    if (uOut == nullptr || m_meshNodes.empty() || m_meshEdges.empty() || m_meshLayerCount < 2) {
+        return false;
+    }
+    const int nNodes = static_cast<int>(m_meshNodes.size());
+    std::vector<double> uAccum(static_cast<std::size_t>(nNodes * 3), 0.0);
+    std::vector<char> nodeActive(static_cast<std::size_t>(nNodes), 0);
+    std::vector<char> nodeFixed(static_cast<std::size_t>(nNodes), 0);
+    for (int r = 0; r < m_meshRingCount; ++r) {
+        nodeFixed[static_cast<std::size_t>(r)] = 1; // 最底层基板三向固定
+    }
+
+    for (int layer = 0; layer < m_meshLayerCount; ++layer) {
+        for (int r = 0; r < m_meshRingCount; ++r) {
+            nodeActive[static_cast<std::size_t>(layer * m_meshRingCount + r)] = 1;
+        }
+        std::vector<char> edgeHasStrain(m_meshEdges.size(), 0);
+        for (std::size_t e = 0; e < m_meshEdges.size(); ++e) {
+            const MeshEdge& edge = m_meshEdges[e];
+            if (!nodeActive[static_cast<std::size_t>(edge.a)] ||
+                !nodeActive[static_cast<std::size_t>(edge.b)]) {
+                continue;
+            }
+            const int la = m_meshNodes[static_cast<std::size_t>(edge.a)].layer;
+            const int lb = m_meshNodes[static_cast<std::size_t>(edge.b)].layer;
+            if (std::max(la, lb) == layer) {
+                edgeHasStrain[e] = 1; // 新生层边施加固有应变
+            }
+        }
+        std::vector<double> du;
+        if (!assembleAndSolveTruss(nodeActive, edgeHasStrain, nodeFixed, &du)) {
+            return false;
+        }
+        for (std::size_t i = 0; i < uAccum.size(); ++i) {
+            uAccum[i] += du[i];
+        }
+    }
+
+    uOut->resize(static_cast<std::size_t>(nNodes));
+    for (int i = 0; i < nNodes; ++i) {
+        (*uOut)[static_cast<std::size_t>(i)] =
+            Vec3Mm{uAccum[static_cast<std::size_t>(i * 3 + 0)], uAccum[static_cast<std::size_t>(i * 3 + 1)],
+                   uAccum[static_cast<std::size_t>(i * 3 + 2)]};
+    }
+    return true;
+}
+
+bool LayeredInherentStrainSolver::solveMeshRelease(std::vector<Vec3Mm>* uOut) {
+    if (uOut == nullptr || m_meshNodes.empty() || m_meshEdges.empty()) {
+        return false;
+    }
+    const int nNodes = static_cast<int>(m_meshNodes.size());
+    std::vector<char> nodeActive(static_cast<std::size_t>(nNodes), 1);
+    std::vector<char> edgeHasStrain(m_meshEdges.size(), 1); // 同一套已装配固有应变
+    std::vector<char> nodeFixed(static_cast<std::size_t>(nNodes), 0);
+    double xMin = m_meshNodes.front().x;
+    for (const MeshNode& n : m_meshNodes) {
+        xMin = std::min(xMin, n.x);
+    }
+    const double xTol = std::max(1e-4, 1e-6 * std::max(m_lengthMm, 1.0));
+    int fixedCount = 0;
+    for (int i = 0; i < nNodes; ++i) {
+        if (m_meshNodes[static_cast<std::size_t>(i)].x <= xMin + xTol) {
+            nodeFixed[static_cast<std::size_t>(i)] = 1; // 根部 x 最小一侧，消刚体模态
+            ++fixedCount;
+        }
+    }
+    if (fixedCount < 3) {
+        return false;
+    }
+
+    std::vector<double> uDof;
+    if (!assembleAndSolveTruss(nodeActive, edgeHasStrain, nodeFixed, &uDof)) {
+        return false;
+    }
+    uOut->resize(static_cast<std::size_t>(nNodes));
+    for (int i = 0; i < nNodes; ++i) {
+        (*uOut)[static_cast<std::size_t>(i)] =
+            Vec3Mm{uDof[static_cast<std::size_t>(i * 3 + 0)], uDof[static_cast<std::size_t>(i * 3 + 1)],
+                   uDof[static_cast<std::size_t>(i * 3 + 2)]};
+    }
+    return true;
+}
+
+DisplacementField LayeredInherentStrainSolver::solveBuildState() {
     const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
+    m_meshDofBuildSolved = false;
+    m_meshBuildU.clear();
+    refreshRealMeshTwoPassFlag();
+
+    if (m_shapeAware && !m_meshNodes.empty() && !m_meshEdges.empty()) {
+        std::vector<Vec3Mm> uMesh;
+        if (solveMeshBuildAccumulated(&uMesh) && uMesh.size() == m_meshNodes.size()) {
+            m_meshBuildU = std::move(uMesh);
+            m_meshDofBuildSolved = true;
+            refreshRealMeshTwoPassFlag();
+            DisplacementField field;
+            field.phase = SolvePhase::Build;
+            field.probes.reserve(m_meshNodes.size());
+            for (std::size_t i = 0; i < m_meshNodes.size(); ++i) {
+                ProbeDisplacement p;
+                p.position = {m_meshNodes[i].x, m_meshNodes[i].y, m_meshNodes[i].z};
+                p.displacement = m_meshBuildU[i];
+                field.probes.push_back(p);
+            }
+            return field;
+        }
+    }
+    // 网格求解失败或无网格：悬臂采样；不得写正向 real-mesh 标记。
     return sampleField(SolvePhase::Build, 0.0, axial);
 }
 
-DisplacementField LayeredInherentStrainSolver::solveReleaseStep() const {
+DisplacementField LayeredInherentStrainSolver::solveReleaseStep() {
     const double kappa = releaseCurvaturePerMm();
     const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
+    m_meshDofReleaseSolved = false;
+    m_meshReleaseU.clear();
+    refreshRealMeshTwoPassFlag();
+
+    if (m_shapeAware && !m_meshNodes.empty() && !m_meshEdges.empty()) {
+        std::vector<Vec3Mm> uMesh;
+        if (solveMeshRelease(&uMesh) && uMesh.size() == m_meshNodes.size()) {
+            m_meshReleaseU = std::move(uMesh);
+            m_meshDofReleaseSolved = true;
+            refreshRealMeshTwoPassFlag();
+            DisplacementField field;
+            field.phase = SolvePhase::Released;
+            field.probes.reserve(m_meshNodes.size());
+            for (std::size_t i = 0; i < m_meshNodes.size(); ++i) {
+                ProbeDisplacement p;
+                p.position = {m_meshNodes[i].x, m_meshNodes[i].y, m_meshNodes[i].z};
+                p.displacement = m_meshReleaseU[i];
+                field.probes.push_back(p);
+            }
+            return field;
+        }
+    }
     return sampleField(SolvePhase::Released, kappa, axial);
 }
 
 UniformScaleBaseline LayeredInherentStrainSolver::uniformTriaxialScaleBaseline(double scale) const {
     UniformScaleBaseline baseline;
     baseline.scale = scale;
-    const DisplacementField release = solveReleaseStep();
+    // 对照基线只需要探针位置；优先用已解网格节点，否则悬臂探针站。
+    if (m_meshDofReleaseSolved && m_meshReleaseU.size() == m_meshNodes.size()) {
+        baseline.probes.reserve(m_meshNodes.size());
+        for (const MeshNode& node : m_meshNodes) {
+            ProbeDisplacement p;
+            p.position = {node.x, node.y, node.z};
+            p.displacement = {(scale - 1.0) * node.x, (scale - 1.0) * node.y, (scale - 1.0) * node.z};
+            baseline.probes.push_back(p);
+        }
+        return baseline;
+    }
+    const double kappa = releaseCurvaturePerMm();
+    const double axial = 0.5 * (m_strain.exx + m_strain.eyy);
+    const DisplacementField release = sampleField(SolvePhase::Released, kappa, axial);
     baseline.probes.reserve(release.probes.size());
     for (const ProbeDisplacement& src : release.probes) {
         ProbeDisplacement p;

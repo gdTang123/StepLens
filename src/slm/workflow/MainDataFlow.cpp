@@ -872,8 +872,12 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
         std::ostringstream note;
         note << why << ";not-memory-only-second-pass-fallback"
              << ";process-mid-brep-not-machine-ready"
-             << ";not-real-mesh-two-pass"
              << ";not-LOCK-ARCH-1-or-3-unconditional-close";
+        if (m_deform.realMeshTwoPassMin()) {
+            note << ";real-mesh-two-pass-min";
+        } else {
+            note << ";not-real-mesh-two-pass";
+        }
         record(FlowStage::MidCompensationBrep, false, note.str());
         m_compensationSolidMm.Nullify();
         m_midBrepReloaded = false;
@@ -980,9 +984,13 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
          << ";mid-part-process.brep"
          << ";mid-compensation-solid.brep"
          << ";not-memory-only-second-pass"
-         << ";not-real-mesh-two-pass"
          << ";not-LOCK-ARCH-1-or-3-unconditional-close"
          << ";not-calibrated";
+    if (m_deform.realMeshTwoPassMin()) {
+        note << ";real-mesh-two-pass-min";
+    } else {
+        note << ";not-real-mesh-two-pass";
+    }
     if (m_midProcessDirectoryAutoResolved) {
         note << ";mid-brep-process-dir-auto-resolved";
     }
@@ -1268,20 +1276,26 @@ bool MainDataFlow::runSliceAndPack() {
         if (m_compensationSolidMm.IsNull() || m_forceCompensationSliceCopyFail) {
             const char* why = m_compensationSolidMm.IsNull() ? "compensation-solid-missing-at-slice"
                                                              : "compensation-solid-slice-copy-failed";
-            record(FlowStage::SlicePreview, false,
-                   std::string(why) + ";slice-fail;not-opened-part-slice-fallback;not-second-pass-aabb-prism;"
-                                      "not-machine-ready-slice;not-real-mesh-two-pass;"
-                                      "not-LOCK-ARCH-1-or-3-unconditional-close");
+            std::ostringstream failNote;
+            failNote << why
+                     << ";slice-fail;not-opened-part-slice-fallback;not-second-pass-aabb-prism;"
+                        "not-machine-ready-slice;not-LOCK-ARCH-1-or-3-unconditional-close";
+            failNote << (m_deform.realMeshTwoPassMin() ? ";real-mesh-two-pass-min"
+                                                       : ";not-real-mesh-two-pass");
+            record(FlowStage::SlicePreview, false, failNote.str());
             m_mayExport = false;
             return false;
         }
         BRepBuilderAPI_Copy copier(m_compensationSolidMm);
         const TopoDS_Shape sliced = copier.Shape();
         if (sliced.IsNull()) {
-            record(FlowStage::SlicePreview, false,
-                   "compensation-solid-slice-copy-failed;slice-fail;not-opened-part-slice-fallback;"
-                   "not-second-pass-aabb-prism;not-machine-ready-slice;not-real-mesh-two-pass;"
-                   "not-LOCK-ARCH-1-or-3-unconditional-close");
+            std::ostringstream failNote;
+            failNote << "compensation-solid-slice-copy-failed;slice-fail;not-opened-part-slice-fallback;"
+                        "not-second-pass-aabb-prism;not-machine-ready-slice;"
+                        "not-LOCK-ARCH-1-or-3-unconditional-close";
+            failNote << (m_deform.realMeshTwoPassMin() ? ";real-mesh-two-pass-min"
+                                                       : ";not-real-mesh-two-pass");
+            record(FlowStage::SlicePreview, false, failNote.str());
             m_mayExport = false;
             return false;
         }
@@ -1297,11 +1311,13 @@ bool MainDataFlow::runSliceAndPack() {
     const auto sliceCheck = m_slice.check();
     if (m_openedSource && m_slice.slicingCompensationSolid() && !sliceCheck.mayExport()) {
         // 截面不能形成可导出预览：失败闭门，禁止退回打开件「切出层来就算过」。
-        record(FlowStage::SlicePreview, false,
-               sliceCheck.message +
-                   ";compensation-solid-slice-not-exportable;not-opened-part-slice-fallback;"
-                   "not-second-pass-aabb-prism;not-machine-ready-slice;not-real-mesh-two-pass;"
-                   "not-LOCK-ARCH-1-or-3-unconditional-close");
+        std::ostringstream failNote;
+        failNote << sliceCheck.message
+                 << ";compensation-solid-slice-not-exportable;not-opened-part-slice-fallback;"
+                    "not-second-pass-aabb-prism;not-machine-ready-slice;"
+                    "not-LOCK-ARCH-1-or-3-unconditional-close";
+        failNote << (m_deform.realMeshTwoPassMin() ? ";real-mesh-two-pass-min" : ";not-real-mesh-two-pass");
+        record(FlowStage::SlicePreview, false, failNote.str());
         m_mayExport = false;
         return false;
     }
@@ -1309,7 +1325,8 @@ bool MainDataFlow::runSliceAndPack() {
         std::ostringstream note;
         note << sliceCheck.message << "; layer_thickness_mm=" << ProcessWindowRecord::layerThicknessMm()
              << "; layer_merge=none; not-machine-ready-slice; not-CLI; not-SLC; not-MakeStar-executable"
-             << "; not-real-mesh-two-pass; not-LOCK-ARCH-1-or-3-unconditional-close";
+             << "; not-LOCK-ARCH-1-or-3-unconditional-close";
+        note << (m_deform.realMeshTwoPassMin() ? "; real-mesh-two-pass-min" : "; not-real-mesh-two-pass");
         if (m_slice.slicingCompensationSolid()) {
             note << "; slice-compensation-solid"
                  << "; source=compensation-solid-horizontal-section"
@@ -1430,8 +1447,16 @@ bool MainDataFlow::runMainPath() {
         note << "build-state;not-release;not-calibrated";
         if (m_deform.shapeAwareConfigured()) {
             note << ";shape-aware-layer-static;not-aabb-size-only;not-fem";
+            if (m_deform.realMeshTwoPassMin()) {
+                note << ";real-mesh-two-pass-min;same-topology-two-pass;mesh-dof-driven";
+            } else if (m_deform.meshDofBuildSolved()) {
+                // 建造态网格自由度已解出，释放步尚未完成：不写正向 two-pass，也不写否定以免污染成功迹。
+                note << ";mesh-dof-driven;same-topology-build";
+            } else {
+                note << ";not-real-mesh-two-pass";
+            }
         } else {
-            note << ";synthetic-cantilever-rect-size";
+            note << ";synthetic-cantilever-rect-size;not-real-mesh-two-pass";
         }
         record(FlowStage::DeformBuild, buildOk, note.str());
     }
@@ -1439,11 +1464,20 @@ bool MainDataFlow::runMainPath() {
         return false;
     }
 
-    // 4) 单独释放步
+    // 4) 单独释放步（与建造态分相位；网格成功时同一拓扑第二遍）
     const auto release = m_deform.runReleaseStep();
     m_releaseWasSeparate = true;
     const bool releaseOk = release.phase == deform::SolvePhase::Released && release.phase != build.phase;
-    record(FlowStage::DeformRelease, releaseOk, "separate-release-step;not-build-state-displacement");
+    {
+        std::ostringstream note;
+        note << "separate-release-step;not-build-state-displacement";
+        if (m_deform.realMeshTwoPassMin()) {
+            note << ";real-mesh-two-pass-min;same-topology-two-pass;mesh-dof-driven";
+        } else {
+            note << ";not-real-mesh-two-pass";
+        }
+        record(FlowStage::DeformRelease, releaseOk, note.str());
+    }
     if (!releaseOk) {
         return false;
     }
@@ -1462,8 +1496,13 @@ bool MainDataFlow::runMainPath() {
         std::ostringstream note;
         if (compOk) {
             note << "surface-inverse-solid;not-loft-prism-fallback;not-fem;not-calibrated;"
-                    "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
+                    "not-compensation-effect;not-LOCK-ARCH-1-or-3-unconditional-close;"
                     "invert-release-displacement;not-uniform-scale-delivery";
+            if (m_deform.realMeshTwoPassMin()) {
+                note << ";real-mesh-two-pass-min;same-topology-two-pass";
+            } else {
+                note << ";not-real-mesh-two-pass";
+            }
         } else {
             note << solidFail;
             if (note.str().find("not-loft-prism-fallback") == std::string::npos) {
@@ -1574,12 +1613,21 @@ std::string MainDataFlow::serializeTrace() const {
     std::ostringstream out;
     out << "steplens-slm-workflow-v1\n";
     out << "status=unverified;not-machine-ready;not-build-package;not-FAR;not-CLI;not-SLC;"
-           "not-MakeStar-executable;not-real-mesh-two-pass;"
-           "not-LOCK-ARCH-1-or-3-unconditional-close\n";
+           "not-MakeStar-executable;not-LOCK-ARCH-1-or-3-unconditional-close;";
+    if (m_deform.realMeshTwoPassMin()) {
+        out << "real-mesh-two-pass-min\n";
+    } else {
+        out << "not-real-mesh-two-pass\n";
+    }
     out << "note=WP-INT-orchestration-only;calls-published-APIs;not-calibrated;"
            "not-compensation-effect;uniform-scale-contrast-only-not-delivery;"
-           "not-real-mesh-two-pass;not-LOCK-ARCH-1-or-3-unconditional-close;"
+           "not-LOCK-ARCH-1-or-3-unconditional-close;"
            "support-opened-face-contact";
+    if (m_deform.realMeshTwoPassMin()) {
+        out << ";real-mesh-two-pass-min;same-topology-two-pass;not-external-fem";
+    } else {
+        out << ";not-real-mesh-two-pass";
+    }
     if (m_slicedCompensationSolid) {
         out << ";slice-compensation-solid;already-placed-compensation-solid";
     } else if (m_openedSource) {
