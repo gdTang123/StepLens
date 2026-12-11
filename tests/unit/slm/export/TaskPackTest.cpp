@@ -213,6 +213,19 @@ TEST(SlmTaskPack, FailedCheckDoesNotWrite) {
     EXPECT_FALSE(std::filesystem::exists(blocked / "support.stl"));
 }
 
+TEST(SlmTaskPack, FloorRiseIntoSolidAabbStillInterferenceFailed) {
+    // 自底板升起、顶面不超过实体顶，但与零件盒体积交叉：盒角色必须干涉失败。
+    // 不得靠「自底板升起且不超出顶面」放行（058 缺口）。
+    steplens::slm::export_::TaskPack pack;
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::PartCompensated,
+                    box(10.0, 10.0, 0.0, 30.0, 25.0, 20.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Support, box(15.0, 12.0, 0.0, 25.0, 22.0, 15.0));
+    pack.setRoleBox(steplens::slm::export_::TaskPackRole::Compensation,
+                    box(50.0, 10.0, 0.0, 60.0, 20.0, 10.0));
+    EXPECT_EQ(pack.check().status, steplens::slm::export_::TaskPackCheckStatus::InterferenceFailed);
+    EXPECT_FALSE(pack.check().mayExport());
+}
+
 TEST(SlmTaskPack, HomologousCompensationAndPartDoNotFailInterferenceInPlateFrame) {
     // 默认夹具语义：补偿体变到成形板系后与 part-compensated AABB 重合；支撑面接触零件底。
     // 不得因同源角色重合失败；也不得靠「局部补偿 AABB 与世界盒 Y 不交」蒙混通过。

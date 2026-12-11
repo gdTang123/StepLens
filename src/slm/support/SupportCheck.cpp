@@ -162,18 +162,20 @@ bool supportTopCornersInsideFootprint(const SupportDefinition& support, const To
     return true;
 }
 
-// 附着带以上：支撑中心 XY 在 z=zmin+0.5+ε 若 SolidClassifier 为 IN，且支撑顶高于附着带 → 明显穿入。
-// 合法底面附着（顶贴 zmin、体在带下）不采样到带上内部，不得误杀。
+// 附着带以上：沿支撑柱身对实体做内外分类。仅采近底一点会漏掉「底空腔、高处穿入」。
+// 顶面附着带内不采样，避免合法贴合被误杀；合法底面附着（顶贴 zmin）不进入本闸。
 bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support, const TopoDS_Shape& solid,
                                                double footprintZmin) {
     const layout::WorldAabbMm world = worldAabbOf(support);
     if (!(world.max.z > footprintZmin + kAttachmentBandMm + 1e-9)) {
         return false;
     }
-    const double zProbe = footprintZmin + kAttachmentBandMm + 1.0e-3;
-    if (zProbe > world.max.z + 1e-9) {
+    const double zLo = footprintZmin + kAttachmentBandMm + 1.0e-3;
+    if (zLo > world.max.z + 1e-9) {
         return false;
     }
+    // 顶面附着带内留给贴合闸；柱身采样止于顶面以下附着带。
+    const double zHi = world.max.z - kAttachmentBandMm;
     const double cx = 0.5 * (world.min.x + world.max.x);
     const double cy = 0.5 * (world.min.y + world.max.y);
     TopoDS_Shape classifyShape = solid;
@@ -185,8 +187,25 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
         classifyShape = solidIt.Current();
     }
     BRepClass3d_SolidClassifier classifier(classifyShape);
-    classifier.Perform(gp_Pnt(cx, cy, zProbe), 1.0e-6);
-    return classifier.State() == TopAbs_IN;
+    const auto probeInside = [&](double z) -> bool {
+        if (z > world.max.z + 1e-9 || z < world.min.z - 1e-9) {
+            return false;
+        }
+        classifier.Perform(gp_Pnt(cx, cy, z), 1.0e-6);
+        return classifier.State() == TopAbs_IN;
+    };
+    if (!(zHi > zLo)) {
+        return probeInside(zLo);
+    }
+    const double span = zHi - zLo;
+    const int steps = std::max(1, static_cast<int>(std::ceil(span / 1.0)));
+    for (int i = 0; i <= steps; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(steps);
+        if (probeInside(zLo + t * span)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
@@ -292,7 +311,8 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         const bool topNearGlobalZmin = std::abs(world.max.z - footprintZmin) <= kAttachmentBandMm + 1e-6;
         const bool meshDrivenOverhangTop = compensationMeshDriven && hasFootprint && !topNearGlobalZmin;
 
-        // opened：分类器 IN 须在近底「顶须贴 zmin」短路之前；合法底面附着不进入该采样。
+        // opened：沿柱身实体分类须在近底「顶须贴 zmin」短路之前；合法底面附着不进入该采样。
+        // 空腔与实体穿入的区分依据实体本身，不得只采近底一点，也不得靠「自底板升起」放行。
         if (hasFootprint &&
             supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
             result.status = SupportCheckStatus::InterferenceFailed;
@@ -302,7 +322,7 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
 
         // 近底方案 S：AABB 附着带外交叉仍失败。网格驱动且顶贴更高悬垂下表面时，
-        // 不因与零件 AABB 在 Z 向重叠单独定罪（穿入仍由分类器闸；包络闸不变）。
+        // 不得仅因与零件世界 AABB 体积交叉误杀空腔柱；穿入由上方实体分类闸闭门（包络闸不变）。
         if (!meshDrivenOverhangTop && clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";

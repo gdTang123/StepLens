@@ -149,34 +149,31 @@ TaskPackCheckResult TaskPack::check() const {
         }
     }
 
-    // 明显干涉：零件/补偿 与支撑。面接触（max==min）可通过。
+    // 明显干涉：零件/补偿 与支撑。面接触（max==min）不构成 aabbsCollide，合法附着可通过。
     // part-compensated 与 compensation 同源重合不互判。
-    // 网格驱动悬垂：支撑柱自底板伸入零件世界 AABB 空腔时，保守 AABB 体积交叉会误杀；
-    // 仍拒绝撑出零件顶面或非自底板的浮空交叉。包络闸与 SupportCheck 穿入闸不关。
+    // 合成盒角色：AABB 体积交叉即失败（含自底板升起、顶面不超过实体顶的穿入）。
+    // 自定义网格角色：AABB 无法区分悬垂空腔与实体穿入——超出实体顶或浮空体积交叉仍失败；
+    // 空腔假阳性不在此定罪，实体穿入由 SupportCheck 沿柱身分类闭门。不得以「自底板升起且不超出顶面」放行。
     const auto supportRoleObviousInterference = [](const layout::WorldAabbMm& solid,
-                                                   const layout::WorldAabbMm& support) -> bool {
-        const bool overlapXy = support.min.x < solid.max.x && support.max.x > solid.min.x &&
-                               support.min.y < solid.max.y && support.max.y > solid.min.y;
-        if (!overlapXy) {
+                                                   const layout::WorldAabbMm& support,
+                                                   bool customMeshRoles) -> bool {
+        if (!layout::aabbsCollide(solid, support)) {
             return false;
         }
-        // 面接触或完全在底面以下：无体积交叉。
-        if (!(support.max.z > solid.min.z)) {
-            return false;
+        if (!customMeshRoles) {
+            return true;
         }
-        // 撑出零件顶面：明显干涉。
         if (support.max.z > solid.max.z + 1.0e-9) {
             return true;
         }
-        // 浮空支撑与实体体积交叉：明显干涉。
         if (support.min.z > 1.0e-6) {
             return true;
         }
-        // 自底板伸入实体 Z 跨度：悬垂下表面支撑的 AABB 假阳性，不在此单独定罪。
         return false;
     };
-    if (supportRoleObviousInterference(m_part.box, m_support.box) ||
-        supportRoleObviousInterference(m_compensation.box, m_support.box)) {
+    const bool customMeshRoles = m_part.hasCustomStl() && m_support.hasCustomStl();
+    if (supportRoleObviousInterference(m_part.box, m_support.box, customMeshRoles) ||
+        supportRoleObviousInterference(m_compensation.box, m_support.box, customMeshRoles)) {
         result.status = TaskPackCheckStatus::InterferenceFailed;
         result.message = "角色之间存在明显干涉，不得导出";
         return result;

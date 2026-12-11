@@ -447,6 +447,67 @@ TEST(SlmSupportPlan, CompensationMeshSameBottomDifferentOverhangYieldsDifferentS
     EXPECT_EQ(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
 }
 
+// 网格驱动：自底板升起、顶面不超过实体顶，但柱身在高于近底附着带处进入实体 → InterferenceFailed。
+// 近底单点采样会漏判（中心在底空腔）；既有浮空/撑出顶面失败测例不能代替本条。
+TEST(SlmSupportPlan, MeshDrivenFloorRisePenetrationAboveAttachmentBandFails) {
+    const double tx = 90.0;
+    const double ty = 100.0;
+    const double tz = 14.0;
+    const TopoDS_Shape overhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    steplens::slm::layout::PlacedPart part;
+    part.id = "overhang-penetrate";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    ASSERT_TRUE(plan.check().mayExport()) << plan.check().message;
+
+    // 选最高顶面支撑（悬垂下表面簇），拉高使其穿过桥体仍不超过实体顶。
+    std::string targetId;
+    double bestTop = -1.0e9;
+    steplens::slm::layout::LocalAabbMm targetBox{};
+    steplens::slm::layout::RigidPoseMm targetPose{};
+    for (const auto& s : plan.exportableSupports()) {
+        const auto w = steplens::slm::support::worldAabbOf(s);
+        if (w.max.z > bestTop) {
+            bestTop = w.max.z;
+            targetId = s.id;
+            targetBox = s.localBox;
+            targetPose = s.pose;
+        }
+    }
+    ASSERT_FALSE(targetId.empty());
+    EXPECT_NEAR(bestTop, tz + 6.0, 1.0);
+
+    const double penetrateTop = zmax - 0.3; // ≤ 实体顶，且深入桥体（桥约 tz+6..tz+10）
+    ASSERT_GT(penetrateTop, tz + 6.5);
+    const double height = penetrateTop - targetPose.translation.z;
+    ASSERT_GT(height, 0.0);
+    ASSERT_TRUE(plan.setGeometry(
+        targetId, steplens::slm::layout::makeBoxFromOrigin(targetBox.sizeX(), targetBox.sizeY(), height),
+        targetPose));
+    const auto penetrated = steplens::slm::support::worldAabbOf(*plan.find(targetId));
+    EXPECT_NEAR(penetrated.min.z, 0.0, 1.0e-6);
+    EXPECT_LE(penetrated.max.z, zmax + 1.0e-9);
+    EXPECT_GT(penetrated.max.z, tz + 6.5);
+
+    const auto result = plan.check();
+    EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed)
+        << result.message;
+    EXPECT_NE(result.message.find("second-pass-obvious-interference"), std::string::npos) << result.message;
+    EXPECT_NE(result.message.find("classifier-in-above-attachment-band"), std::string::npos)
+        << result.message;
+    EXPECT_FALSE(result.mayExport());
+}
+
 TEST(SlmSupportPlan, CompensationMeshFailureKeepsNegativeMarker) {
     steplens::slm::support::SupportPlan plan;
     plan.setFixturePart(elevatedBox("mesh-fail", 20.0, 20.0, 10.0, 40.0, 50.0, 12.0));
