@@ -35,8 +35,9 @@ struct SupportCheckResult {
 };
 
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
-// footprintShape 非空时：支撑顶面 XY 必须落在形体水平底面轮廓内（不得靠世界 AABB 底面矩形过闸）。
-// compensationMeshDriven=true：额外校核顶面到补偿实体表面的贴合；近底轮廓仍作方案 S 足迹闸。
+// footprintShape 非空时：贴近全局 zmin 的支撑顶面 XY 须落在近底水平轮廓内（方案 S；不得靠世界 AABB
+// 底面矩形过闸）。compensationMeshDriven=true：额外校核顶面到补偿实体表面贴合；顶面贴合更高悬垂
+// 下表面时不得仅因未贴近全局 zmin 被拒。包络/明显干涉闸不得关闭。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                                const std::vector<SupportDefinition>& supports,
                                                const TopoDS_Shape* footprintShapeMm = nullptr,

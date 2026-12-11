@@ -289,8 +289,10 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return failEnvelope(EnvelopeVerdict::RejectZTopFull, "支撑世界包围盒顶满 Z=420 mm");
         }
 
-        // opened：分类器 IN 须在「顶须贴 zmin」之前；否则 max.z>zmin+0.5 与贴顶前置互斥，枝不可达。
-        // 合法底面附着（顶在附着带内）不进入该采样，不得误杀。
+        const bool topNearGlobalZmin = std::abs(world.max.z - footprintZmin) <= kAttachmentBandMm + 1e-6;
+        const bool meshDrivenOverhangTop = compensationMeshDriven && hasFootprint && !topNearGlobalZmin;
+
+        // opened：分类器 IN 须在近底「顶须贴 zmin」短路之前；合法底面附着不进入该采样。
         if (hasFootprint &&
             supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
             result.status = SupportCheckStatus::InterferenceFailed;
@@ -299,25 +301,30 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return result;
         }
 
-        if (clearInterferenceBeyondAttachment(world, partWorld)) {
+        // 近底方案 S：AABB 附着带外交叉仍失败。网格驱动且顶贴更高悬垂下表面时，
+        // 不因与零件 AABB 在 Z 向重叠单独定罪（穿入仍由分类器闸；包络闸不变）。
+        if (!meshDrivenOverhangTop && clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";
             return result;
         }
 
         if (hasFootprint) {
-            // 顶面附着带：未穿入内部时，支撑顶仍须贴近形体 zmin（方案 S 面接触）。
-            if (std::abs(world.max.z - footprintZmin) > kAttachmentBandMm + 1e-6) {
+            if (topNearGlobalZmin) {
+                // 方案 S：贴近底 zmin 的支撑继续要求近底轮廓足迹。
+                if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
+                                                      footprintFaces)) {
+                    result.status = SupportCheckStatus::FootprintFailed;
+                    result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
+                    return result;
+                }
+            } else if (!compensationMeshDriven) {
+                // 非网格路径不得把顶面抬到全局 zmin 附着带之外。
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
                 return result;
             }
-            if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
-                                                  footprintFaces)) {
-                result.status = SupportCheckStatus::FootprintFailed;
-                result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
-                return result;
-            }
+            // 网格驱动 + 更高悬垂顶面：不因未贴近全局 zmin 被拒；贴合闸在下方。
         }
         if (compensationMeshDriven && footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
             if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {

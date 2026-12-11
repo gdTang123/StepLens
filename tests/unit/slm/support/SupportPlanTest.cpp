@@ -55,20 +55,26 @@ TopoDS_Shape translateShapeMm(const TopoDS_Shape& local, double tx, double ty, d
     return xform.Shape();
 }
 
-// 与 40×20×10 实心盒同外包，但近底为两分离垫块（下表面网格不同）。
-TopoDS_Shape twoPadBridgeLocalMm() {
+// 与 40×20×10 实心盒同外包：近底两分离垫块 + 指定高度的桥（悬垂下表面）。
+TopoDS_Shape twoPadOverhangLocalMm(double overhangZmin, double overhangThickness) {
     const TopoDS_Shape left = BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape();
     gp_Trsf rightMove;
     rightMove.SetTranslation(gp_Vec(30.0, 0.0, 0.0));
     BRepBuilderAPI_Transform rightX(BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape(), rightMove, Standard_True);
     gp_Trsf bridgeMove;
-    bridgeMove.SetTranslation(gp_Vec(0.0, 0.0, 6.0));
-    BRepBuilderAPI_Transform bridgeX(BRepPrimAPI_MakeBox(40.0, 20.0, 4.0).Shape(), bridgeMove, Standard_True);
+    bridgeMove.SetTranslation(gp_Vec(0.0, 0.0, overhangZmin));
+    BRepBuilderAPI_Transform bridgeX(BRepPrimAPI_MakeBox(40.0, 20.0, overhangThickness).Shape(), bridgeMove,
+                                     Standard_True);
     BRepAlgoAPI_Fuse fusePads(left, rightX.Shape());
     fusePads.Build();
     BRepAlgoAPI_Fuse fuseAll(fusePads.Shape(), bridgeX.Shape());
     fuseAll.Build();
     return fuseAll.Shape();
+}
+
+// 与 40×20×10 实心盒同外包，但近底为两分离垫块（下表面网格不同）。
+TopoDS_Shape twoPadBridgeLocalMm() {
+    return twoPadOverhangLocalMm(6.0, 4.0);
 }
 
 void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* zmin, double* xmax,
@@ -344,6 +350,101 @@ TEST(SlmSupportPlan, CompensationMeshTopAdheresToBottomSurface) {
         EXPECT_NEAR(world.max.z, 18.0, steplens::slm::support::kAttachmentBandMm + 1.0e-3);
         EXPECT_GT(world.min.z, -1.0e-9);
     }
+}
+
+// 近底两垫块相同、AABB 相同，但更高悬垂下表面高度不同 → 第二遍支撑集合可测不同。
+// 既有近底两垫块对照不能代替本条（差异须来自更高悬垂层，而非仅近底）。
+TEST(SlmSupportPlan, CompensationMeshSameBottomDifferentOverhangYieldsDifferentSupports) {
+    const double tx = 85.0;
+    const double ty = 95.0;
+    const double tz = 16.0;
+    // 同外包 40×20×10：桥下表面分别在局部 z=6 与 z=8。
+    const TopoDS_Shape lowOverhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+    const TopoDS_Shape highOverhang = translateShapeMm(twoPadOverhangLocalMm(8.0, 2.0), tx, ty, tz);
+
+    double ax0 = 0, ay0 = 0, az0 = 0, ax1 = 0, ay1 = 0, az1 = 0;
+    double bx0 = 0, by0 = 0, bz0 = 0, bx1 = 0, by1 = 0, bz1 = 0;
+    aabbOfShape(lowOverhang, &ax0, &ay0, &az0, &ax1, &ay1, &az1);
+    aabbOfShape(highOverhang, &bx0, &by0, &bz0, &bx1, &by1, &bz1);
+    EXPECT_NEAR(ax0, bx0, 1.0e-3);
+    EXPECT_NEAR(ay0, by0, 1.0e-3);
+    EXPECT_NEAR(az0, bz0, 1.0e-3);
+    EXPECT_NEAR(ax1, bx1, 1.0e-3);
+    EXPECT_NEAR(ay1, by1, 1.0e-3);
+    EXPECT_NEAR(az1, bz1, 1.0e-3);
+
+    auto partFor = [&](const TopoDS_Shape& shape, const char* id) {
+        double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+        aabbOfShape(shape, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+        steplens::slm::layout::PlacedPart part;
+        part.id = id;
+        part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+        part.pose.translation = {xmin, ymin, zmin};
+        part.pose.yawRadians = 0.0;
+        return part;
+    };
+
+    steplens::slm::support::SupportPlan lowPlan;
+    lowPlan.setFixturePart(partFor(lowOverhang, "overhang-low"));
+    lowPlan.setPlacedFixtureShapeMm(lowOverhang);
+    ASSERT_GE(lowPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(lowPlan.lastGenerateMeshDriven());
+
+    steplens::slm::support::SupportPlan highPlan;
+    highPlan.setFixturePart(partFor(highOverhang, "overhang-high"));
+    highPlan.setPlacedFixtureShapeMm(highOverhang);
+    ASSERT_GE(highPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(highPlan.lastGenerateMeshDriven());
+
+    const auto& lowSup = lowPlan.exportableSupports();
+    const auto& highSup = highPlan.exportableSupports();
+    ASSERT_FALSE(lowSup.empty());
+    ASSERT_FALSE(highSup.empty());
+
+    auto maxTopZ = [](const std::vector<steplens::slm::support::SupportDefinition>& supports) {
+        double mz = -1.0e9;
+        for (const auto& s : supports) {
+            mz = std::max(mz, steplens::slm::support::worldAabbOf(s).max.z);
+        }
+        return mz;
+    };
+    const double lowTop = maxTopZ(lowSup);
+    const double highTop = maxTopZ(highSup);
+    // 悬垂下表面分别约 tz+6 与 tz+8；最高支撑顶须可测不同。
+    EXPECT_NEAR(lowTop, tz + 6.0, 1.0);
+    EXPECT_NEAR(highTop, tz + 8.0, 1.0);
+    EXPECT_GT(std::abs(highTop - lowTop), 1.0) << "higher overhang underside must change support top height";
+
+    bool different = lowSup.size() != highSup.size() || std::abs(highTop - lowTop) > 1.0;
+    if (!different) {
+        for (std::size_t i = 0; i < lowSup.size() && i < highSup.size(); ++i) {
+            const auto lw = steplens::slm::support::worldAabbOf(lowSup[i]);
+            const auto hw = steplens::slm::support::worldAabbOf(highSup[i]);
+            if (std::abs(lw.max.z - hw.max.z) > 1.0 || std::abs(lw.sizeX() - hw.sizeX()) > 2.0 ||
+                std::abs(lw.sizeY() - hw.sizeY()) > 2.0) {
+                different = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(different) << "same AABB/near-bottom but different overhang must differ supports";
+
+    // 须同时保留近底垫块支撑与更高悬垂支撑（高度分层聚类，不得并成一簇）。
+    EXPECT_GE(lowSup.size(), 3u) << "two pads + overhang underside should yield >=3 supports";
+    EXPECT_GE(highSup.size(), 3u);
+
+    EXPECT_TRUE(lowPlan.check().mayExport()) << lowPlan.check().message;
+    EXPECT_TRUE(highPlan.check().mayExport()) << highPlan.check().message;
+
+    const auto bytes = lowPlan.serializeForSave();
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_NE(text.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(text.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos);
+    EXPECT_NE(text.find("not-calibrated"), std::string::npos);
+    EXPECT_NE(text.find("not-compensation-effect"), std::string::npos);
+    EXPECT_NE(text.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    EXPECT_NE(text.find("not-machine-ready"), std::string::npos);
+    EXPECT_EQ(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
 }
 
 TEST(SlmSupportPlan, CompensationMeshFailureKeepsNegativeMarker) {

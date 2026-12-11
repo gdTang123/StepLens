@@ -149,12 +149,34 @@ TaskPackCheckResult TaskPack::check() const {
         }
     }
 
-    // 明显干涉：AABB 体积交叉失败。面接触（max==min）不构成 aabbsCollide，合法附着可通过。
-    // part-compensated 与 compensation 是同一几何的成形板系/零件系副本：变到成形板系后 AABB
-    // 几乎重合，二者之间的「重合」不得判为干涉失败。只校核各自对支撑，以及零件对支撑。
-    // 各角色 box 均须已是成形板系包围盒，不得拿局部补偿 AABB 与世界盒混比。
-    if (layout::aabbsCollide(m_part.box, m_support.box) ||
-        layout::aabbsCollide(m_support.box, m_compensation.box)) {
+    // 明显干涉：零件/补偿 与支撑。面接触（max==min）可通过。
+    // part-compensated 与 compensation 同源重合不互判。
+    // 网格驱动悬垂：支撑柱自底板伸入零件世界 AABB 空腔时，保守 AABB 体积交叉会误杀；
+    // 仍拒绝撑出零件顶面或非自底板的浮空交叉。包络闸与 SupportCheck 穿入闸不关。
+    const auto supportRoleObviousInterference = [](const layout::WorldAabbMm& solid,
+                                                   const layout::WorldAabbMm& support) -> bool {
+        const bool overlapXy = support.min.x < solid.max.x && support.max.x > solid.min.x &&
+                               support.min.y < solid.max.y && support.max.y > solid.min.y;
+        if (!overlapXy) {
+            return false;
+        }
+        // 面接触或完全在底面以下：无体积交叉。
+        if (!(support.max.z > solid.min.z)) {
+            return false;
+        }
+        // 撑出零件顶面：明显干涉。
+        if (support.max.z > solid.max.z + 1.0e-9) {
+            return true;
+        }
+        // 浮空支撑与实体体积交叉：明显干涉。
+        if (support.min.z > 1.0e-6) {
+            return true;
+        }
+        // 自底板伸入实体 Z 跨度：悬垂下表面支撑的 AABB 假阳性，不在此单独定罪。
+        return false;
+    };
+    if (supportRoleObviousInterference(m_part.box, m_support.box) ||
+        supportRoleObviousInterference(m_compensation.box, m_support.box)) {
         result.status = TaskPackCheckStatus::InterferenceFailed;
         result.message = "角色之间存在明显干涉，不得导出";
         return result;

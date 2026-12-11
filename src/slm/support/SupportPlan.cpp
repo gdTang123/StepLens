@@ -52,6 +52,7 @@ struct DownTriangle {
     double cx = 0.0;
     double cy = 0.0;
     double cz = 0.0;
+    double minZ = 0.0;
     double minX = 0.0;
     double maxX = 0.0;
     double minY = 0.0;
@@ -109,6 +110,7 @@ bool collectDownwardTriangles(const TopoDS_Shape& shape, std::vector<DownTriangl
             tri.cx = (p1.X() + p2.X() + p3.X()) / 3.0;
             tri.cy = (p1.Y() + p2.Y() + p3.Y()) / 3.0;
             tri.cz = (p1.Z() + p2.Z() + p3.Z()) / 3.0;
+            tri.minZ = std::min({p1.Z(), p2.Z(), p3.Z()});
             tri.minX = std::min({p1.X(), p2.X(), p3.X()});
             tri.maxX = std::max({p1.X(), p2.X(), p3.X()});
             tri.minY = std::min({p1.Y(), p2.Y(), p3.Y()});
@@ -122,7 +124,8 @@ bool collectDownwardTriangles(const TopoDS_Shape& shape, std::vector<DownTriangl
 
 int findClusterRoot(std::vector<int>& parent, int i) {
     while (parent[static_cast<std::size_t>(i)] != i) {
-        parent[static_cast<std::size_t>(i)] = parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(i)])];
+        const int parentIdx = parent[static_cast<std::size_t>(i)];
+        parent[static_cast<std::size_t>(i)] = parent[static_cast<std::size_t>(parentIdx)];
         i = parent[static_cast<std::size_t>(i)];
     }
     return i;
@@ -140,6 +143,7 @@ struct DownCluster {
     double cx = 0.0;
     double cy = 0.0;
     double cz = 0.0;
+    double minZ = 0.0;
     double minX = 0.0;
     double maxX = 0.0;
     double minY = 0.0;
@@ -148,20 +152,22 @@ struct DownCluster {
     int count = 0;
 };
 
-std::vector<DownCluster> clusterDownwardTriangles(const std::vector<DownTriangle>& tris, double joinMm) {
+std::vector<DownCluster> clusterDownwardTriangles(const std::vector<DownTriangle>& tris, double joinMm,
+                                                  double joinZMm) {
     const int n = static_cast<int>(tris.size());
     std::vector<int> parent(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         parent[static_cast<std::size_t>(i)] = i;
     }
-    // 以三角面 XY 外包膨胀后的相交判定连通，避免仅靠重心距离把整片底面拆碎。
+    // XY 外包膨胀相交且高度接近才连通：不同高度悬垂下表面不得仅因 XY 重叠并簇。
     for (int i = 0; i < n; ++i) {
         const DownTriangle& a = tris[static_cast<std::size_t>(i)];
         for (int j = i + 1; j < n; ++j) {
             const DownTriangle& b = tris[static_cast<std::size_t>(j)];
             const bool overlapX = a.maxX + joinMm >= b.minX && b.maxX + joinMm >= a.minX;
             const bool overlapY = a.maxY + joinMm >= b.minY && b.maxY + joinMm >= a.minY;
-            if (overlapX && overlapY) {
+            const bool nearZ = std::abs(a.cz - b.cz) <= joinZMm;
+            if (overlapX && overlapY && nearZ) {
                 uniteCluster(parent, i, j);
             }
         }
@@ -178,11 +184,13 @@ std::vector<DownCluster> clusterDownwardTriangles(const std::vector<DownTriangle
             c.maxX = t.maxX;
             c.minY = t.minY;
             c.maxY = t.maxY;
+            c.minZ = t.minZ;
         } else {
             c.minX = std::min(c.minX, t.minX);
             c.maxX = std::max(c.maxX, t.maxX);
             c.minY = std::min(c.minY, t.minY);
             c.maxY = std::max(c.maxY, t.maxY);
+            c.minZ = std::min(c.minZ, t.minZ);
         }
         c.cx += t.cx * t.area;
         c.cy += t.cy * t.area;
@@ -364,26 +372,13 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         // 底面贴板：无需支撑；不算网格失败，也不得写正向网格驱动标记。
         return 0;
     }
-    const double extentZ = box.CornerMax().Z() - zmin;
-    // 近底层朝下三角面：区分悬垂中层与贴底板面；布置仍来自离散网格而非近底截面轮廓缩放。
-    const double bottomBand = zmin + std::max(0.75, std::min(2.5, 0.08 * std::max(extentZ, 1.0)));
 
     std::vector<DownTriangle> down;
     if (!collectDownwardTriangles(m_placedShapeMm, &down)) {
         m_meshGenerateFailed = true;
         return 0;
     }
-    std::vector<DownTriangle> nearBottom;
-    nearBottom.reserve(down.size());
-    for (const DownTriangle& t : down) {
-        if (t.cz <= bottomBand + 1.0e-9) {
-            nearBottom.push_back(t);
-        }
-    }
-    if (nearBottom.empty()) {
-        m_meshGenerateFailed = true;
-        return 0;
-    }
+    // 纳入全部朝下三角面（含高于近底带的悬垂下表面），不得只取近底带。
 
     // 转到夹具局部 XY 再聚类，使偏航形体足迹与支撑偏航一致（避免世界 AABB 棱柱穿出轮廓）。
     const double yaw = m_part->pose.yawRadians;
@@ -396,8 +391,8 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
     };
 
     std::vector<DownTriangle> localTris;
-    localTris.reserve(nearBottom.size());
-    for (const DownTriangle& t : nearBottom) {
+    localTris.reserve(down.size());
+    for (const DownTriangle& t : down) {
         DownTriangle local = t;
         const auto cxy = toLocalXy(t.cx, t.cy);
         local.cx = cxy.first;
@@ -413,9 +408,10 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         localTris.push_back(local);
     }
 
-    // 小膨胀连通共边三角面；垫块间隙（本测例约 20 mm）不得被粘连。
+    // 小膨胀连通共边三角面；垫块间隙不得粘连；高度分层避免桥底与垫块并簇。
     const double joinMm = 1.0;
-    const std::vector<DownCluster> clusters = clusterDownwardTriangles(localTris, joinMm);
+    const double joinZMm = 1.0;
+    const std::vector<DownCluster> clusters = clusterDownwardTriangles(localTris, joinMm, joinZMm);
     if (clusters.empty()) {
         m_meshGenerateFailed = true;
         return 0;
@@ -429,7 +425,7 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
     const double minArea = std::max(0.25, 0.05 * maxArea);
     std::size_t added = 0;
     for (const DownCluster& c : clusters) {
-        if (!(c.area >= minArea) || !(c.cz > 0.0)) {
+        if (!(c.area >= minArea) || !(c.minZ > 0.0)) {
             continue;
         }
         const double spanX = std::max(1.0e-6, c.maxX - c.minX);
@@ -465,8 +461,8 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         sectionX = 2.0 * halfX;
         sectionY = 2.0 * halfY;
 
-        // 顶面贴近底 zmin（方案 S 附着带）；平面位置仍由三角面簇决定。
-        const double height = zmin;
+        // 顶面落到对应下表面三角面（簇顶点最低 Z），不得一律固定为底 zmin。
+        const double height = c.minZ;
 
         const layout::Vec3Mm localCenter = {cx, cy, m_part->localBox.min.z};
         const layout::Vec3Mm worldCenter = layout::transformLocalPointYaw(localCenter, m_part->pose);
