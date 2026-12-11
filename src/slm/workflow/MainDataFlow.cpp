@@ -1238,6 +1238,8 @@ void MainDataFlow::prepareTaskPackRoles() {
         const std::vector<std::uint8_t> supportStl =
             export_::writeAsciiTriangleMeshStl("support", supportTris);
         m_pack.setRoleMeshStl(export_::TaskPackRole::Support, supportEnv, supportStl);
+        // 逐根支撑 + 补偿实体闭门：不得靠并集 AABB「自底板升起」放行穿入柱。
+        m_pack.setSupportSolidInterferenceContext(m_compensationSolidMm, m_support2.exportableSupports());
     } else {
         layout::WorldAabbMm supportWorld = partWorld;
         supportWorld.max.z = partWorld.min.z;

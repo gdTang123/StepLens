@@ -6,4 +6,8 @@ steplens_add_module(slm_export
     AsciiStlWriter.h
     TaskPack.cpp
     TaskPack.h)
-target_link_libraries(steplens_slm_export PUBLIC steplens::slm_common steplens::slm_geom steplens::slm_layout)
+target_link_libraries(steplens_slm_export PUBLIC
+    steplens::slm_common
+    steplens::slm_geom
+    steplens::slm_layout
+    steplens::slm_support)

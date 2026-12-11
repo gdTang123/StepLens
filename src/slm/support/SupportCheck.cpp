@@ -162,8 +162,8 @@ bool supportTopCornersInsideFootprint(const SupportDefinition& support, const To
     return true;
 }
 
-// 附着带以上：沿支撑柱身对实体做内外分类。仅采近底一点会漏掉「底空腔、高处穿入」。
-// 顶面附着带内不采样，避免合法贴合被误杀；合法底面附着（顶贴 zmin）不进入本闸。
+} // namespace
+
 bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support, const TopoDS_Shape& solid,
                                                double footprintZmin) {
     const layout::WorldAabbMm world = worldAabbOf(support);
@@ -176,8 +176,27 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
     }
     // 顶面附着带内留给贴合闸；柱身采样止于顶面以下附着带。
     const double zHi = world.max.z - kAttachmentBandMm;
-    const double cx = 0.5 * (world.min.x + world.max.x);
-    const double cy = 0.5 * (world.min.y + world.max.y);
+    // 柱身截面：局部 XY 中心 + 四角 + 四边中点（绕 Z 变到板系）。不得只采世界 AABB 中心线。
+    const double lx0 = support.localBox.min.x;
+    const double ly0 = support.localBox.min.y;
+    const double lx1 = support.localBox.max.x;
+    const double ly1 = support.localBox.max.y;
+    const double lxm = 0.5 * (lx0 + lx1);
+    const double lym = 0.5 * (ly0 + ly1);
+    const layout::Vec3Mm localXy[9] = {
+        {lxm, lym, support.localBox.min.z}, {lx0, ly0, support.localBox.min.z},
+        {lx1, ly0, support.localBox.min.z}, {lx1, ly1, support.localBox.min.z},
+        {lx0, ly1, support.localBox.min.z}, {lxm, ly0, support.localBox.min.z},
+        {lx1, lym, support.localBox.min.z}, {lxm, ly1, support.localBox.min.z},
+        {lx0, lym, support.localBox.min.z},
+    };
+    double sampleX[9];
+    double sampleY[9];
+    for (int i = 0; i < 9; ++i) {
+        const auto w = layout::transformLocalPointYaw(localXy[i], support.pose);
+        sampleX[i] = w.x;
+        sampleY[i] = w.y;
+    }
     TopoDS_Shape classifyShape = solid;
     if (classifyShape.ShapeType() != TopAbs_SOLID) {
         TopExp_Explorer solidIt(classifyShape, TopAbs_SOLID);
@@ -187,26 +206,36 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
         classifyShape = solidIt.Current();
     }
     BRepClass3d_SolidClassifier classifier(classifyShape);
-    const auto probeInside = [&](double z) -> bool {
+    const auto probeInside = [&](double x, double y, double z) -> bool {
         if (z > world.max.z + 1e-9 || z < world.min.z - 1e-9) {
             return false;
         }
-        classifier.Perform(gp_Pnt(cx, cy, z), 1.0e-6);
+        classifier.Perform(gp_Pnt(x, y, z), 1.0e-6);
         return classifier.State() == TopAbs_IN;
     };
+    const auto anyXyInsideAtZ = [&](double z) -> bool {
+        for (int i = 0; i < 9; ++i) {
+            if (probeInside(sampleX[i], sampleY[i], z)) {
+                return true;
+            }
+        }
+        return false;
+    };
     if (!(zHi > zLo)) {
-        return probeInside(zLo);
+        return anyXyInsideAtZ(zLo);
     }
     const double span = zHi - zLo;
     const int steps = std::max(1, static_cast<int>(std::ceil(span / 1.0)));
     for (int i = 0; i <= steps; ++i) {
         const double t = static_cast<double>(i) / static_cast<double>(steps);
-        if (probeInside(zLo + t * span)) {
+        if (anyXyInsideAtZ(zLo + t * span)) {
             return true;
         }
     }
     return false;
 }
+
+namespace {
 
 // 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
 bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const TopoDS_Shape& solid,

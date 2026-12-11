@@ -1,14 +1,23 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/common/TaskSession.h"
+#include "slm/export/AsciiStlWriter.h"
 #include "slm/export/TaskPack.h"
 #include "slm/export/TaskPackTypes.h"
 #include "slm/layout/LayoutTypes.h"
+#include "slm/support/SupportTypes.h"
+
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <TopoDS_Shape.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -224,6 +233,59 @@ TEST(SlmTaskPack, FloorRiseIntoSolidAabbStillInterferenceFailed) {
                     box(50.0, 10.0, 0.0, 60.0, 20.0, 10.0));
     EXPECT_EQ(pack.check().status, steplens::slm::export_::TaskPackCheckStatus::InterferenceFailed);
     EXPECT_FALSE(pack.check().mayExport());
+}
+
+TEST(SlmTaskPack, OpenedCustomMeshFloorRisePenetrationFailsPackCheck) {
+    // opened 自定义网格角色：自底板升起、顶不超过实体顶，但柱身进入实体 → 任务包失败不得导出。
+    // 旧并集 AABB「自底板升起」放宽枝会放行；须逐根 + 实体分类闭门。
+    const double tx = 50.0;
+    const double ty = 60.0;
+    const double tz = 20.0;
+    const double sx = 40.0;
+    const double sy = 30.0;
+    const double sz = 25.0;
+    const TopoDS_Shape local = BRepPrimAPI_MakeBox(sx, sy, sz).Shape();
+    gp_Trsf toWorld;
+    toWorld.SetTranslation(gp_Vec(tx, ty, tz));
+    BRepBuilderAPI_Transform xform(local, toWorld, Standard_True);
+    const TopoDS_Shape solid = xform.Shape();
+
+    const auto partBox = box(tx, ty, tz, tx + sx, ty + sy, tz + sz);
+    // 并集角色盒可含一根贴底合法柱，掩盖另一根穿入柱的浮空/穿入。
+    const auto supportUnion = box(tx + 5.0, ty + 5.0, 0.0, tx + sx - 5.0, ty + sy - 5.0, tz + 15.0);
+    const auto dummyStl = steplens::slm::export_::writeAsciiBoxStl("role", partBox);
+
+    steplens::slm::export_::TaskPack pack;
+    pack.setRoleMeshStl(steplens::slm::export_::TaskPackRole::PartCompensated, partBox, dummyStl);
+    pack.setRoleMeshStl(steplens::slm::export_::TaskPackRole::Support, supportUnion, dummyStl);
+    pack.setRoleMeshStl(steplens::slm::export_::TaskPackRole::Compensation, partBox, dummyStl);
+
+    steplens::slm::support::SupportDefinition floorOk;
+    floorOk.id = "floor-ok";
+    floorOk.localBox = steplens::slm::layout::makeBoxFromOrigin(8.0, 8.0, tz);
+    floorOk.pose.translation = {tx + 8.0, ty + 8.0, 0.0};
+
+    steplens::slm::support::SupportDefinition penetrate;
+    penetrate.id = "penetrate";
+    // 自底板升起至实体内部（顶 < 实体顶），柱身高于附着带进入 Solid。
+    penetrate.localBox = steplens::slm::layout::makeBoxFromOrigin(10.0, 10.0, tz + 15.0);
+    penetrate.pose.translation = {tx + 15.0, ty + 10.0, 0.0};
+
+    std::vector<steplens::slm::support::SupportDefinition> supports{floorOk, penetrate};
+    pack.setSupportSolidInterferenceContext(solid, supports);
+
+    const auto checked = pack.check();
+    EXPECT_EQ(checked.status, steplens::slm::export_::TaskPackCheckStatus::InterferenceFailed)
+        << checked.message;
+    EXPECT_NE(checked.message.find("per-support-solid-interference"), std::string::npos) << checked.message;
+    EXPECT_FALSE(checked.mayExport());
+
+    const auto dir = tempDir() / "opened-mesh-penetrate-pack";
+    std::filesystem::remove_all(dir);
+    auto session = openTempOriginal(tempDir(), "PACK-MESH-PENETRATE");
+    ASSERT_TRUE(session.has_value());
+    EXPECT_NE(pack.saveCheckedPackDirectory(*session, dir).reason, steplens::slm::SaveRejectReason::Ok);
+    EXPECT_FALSE(std::filesystem::exists(dir / "support.stl"));
 }
 
 TEST(SlmTaskPack, HomologousCompensationAndPartDoNotFailInterferenceInPlateFrame) {

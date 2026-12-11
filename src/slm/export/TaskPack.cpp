@@ -3,10 +3,15 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/export/AsciiStlWriter.h"
 #include "slm/layout/LayoutCheck.h"
+#include "slm/support/SupportCheck.h"
+
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 namespace steplens::slm::export_ {
 namespace {
@@ -80,6 +85,9 @@ void TaskPack::clear() {
     m_support.role = TaskPackRole::Support;
     m_compensation = RoleMeshBox{};
     m_compensation.role = TaskPackRole::Compensation;
+    m_hasInterferenceContext = false;
+    m_interferenceSolidMm.Nullify();
+    m_interferenceSupports.clear();
 }
 
 RoleMeshBox& TaskPack::mutableRole(TaskPackRole role) {
@@ -123,6 +131,13 @@ void TaskPack::setRoleMeshStl(TaskPackRole role, layout::WorldAabbMm envelopeAab
     slot.present = true;
 }
 
+void TaskPack::setSupportSolidInterferenceContext(const TopoDS_Shape& solidMm,
+                                                  std::vector<support::SupportDefinition> supports) {
+    m_interferenceSolidMm = solidMm;
+    m_interferenceSupports = std::move(supports);
+    m_hasInterferenceContext = !m_interferenceSolidMm.IsNull();
+}
+
 bool TaskPack::allRolesPresent() const noexcept {
     return m_part.present && m_support.present && m_compensation.present;
 }
@@ -152,31 +167,63 @@ TaskPackCheckResult TaskPack::check() const {
     // 明显干涉：零件/补偿 与支撑。面接触（max==min）不构成 aabbsCollide，合法附着可通过。
     // part-compensated 与 compensation 同源重合不互判。
     // 合成盒角色：AABB 体积交叉即失败（含自底板升起、顶面不超过实体顶的穿入）。
-    // 自定义网格角色：AABB 无法区分悬垂空腔与实体穿入——超出实体顶或浮空体积交叉仍失败；
-    // 空腔假阳性不在此定罪，实体穿入由 SupportCheck 沿柱身分类闭门。不得以「自底板升起且不超出顶面」放行。
-    const auto supportRoleObviousInterference = [](const layout::WorldAabbMm& solid,
-                                                   const layout::WorldAabbMm& support,
-                                                   bool customMeshRoles) -> bool {
-        if (!layout::aabbsCollide(solid, support)) {
-            return false;
-        }
-        if (!customMeshRoles) {
-            return true;
-        }
-        if (support.max.z > solid.max.z + 1.0e-9) {
-            return true;
-        }
-        if (support.min.z > 1.0e-6) {
-            return true;
-        }
-        return false;
-    };
+    // 自定义网格角色：不得用并集 AABB「自底板升起且不超出顶面」放行；须逐根支撑对照实体本身。
+    // 悬垂空腔合法柱不得仅因与世界 AABB 体积交叉被误杀。
     const bool customMeshRoles = m_part.hasCustomStl() && m_support.hasCustomStl();
-    if (supportRoleObviousInterference(m_part.box, m_support.box, customMeshRoles) ||
-        supportRoleObviousInterference(m_compensation.box, m_support.box, customMeshRoles)) {
-        result.status = TaskPackCheckStatus::InterferenceFailed;
-        result.message = "角色之间存在明显干涉，不得导出";
-        return result;
+    if (!customMeshRoles) {
+        if (layout::aabbsCollide(m_part.box, m_support.box) ||
+            layout::aabbsCollide(m_compensation.box, m_support.box)) {
+            result.status = TaskPackCheckStatus::InterferenceFailed;
+            result.message = "角色之间存在明显干涉，不得导出";
+            return result;
+        }
+    } else if (!m_hasInterferenceContext) {
+        // 无逐根实体上下文：不得退回并集 AABB 放宽枝；体积交叉即失败。
+        if (layout::aabbsCollide(m_part.box, m_support.box) ||
+            layout::aabbsCollide(m_compensation.box, m_support.box)) {
+            result.status = TaskPackCheckStatus::InterferenceFailed;
+            result.message = "自定义网格角色缺少逐根实体干涉上下文且包围盒交叉，不得导出";
+            return result;
+        }
+    } else {
+        Bnd_Box solidBox;
+        BRepBndLib::Add(m_interferenceSolidMm, solidBox);
+        solidBox.SetGap(0.0);
+        if (solidBox.IsVoid()) {
+            result.status = TaskPackCheckStatus::InterferenceFailed;
+            result.message = "干涉实体包围盒无效，不得导出";
+            return result;
+        }
+        const double solidZmin = solidBox.CornerMin().Z();
+        const double solidZmax = solidBox.CornerMax().Z();
+        const layout::WorldAabbMm solidWorld{{solidBox.CornerMin().X(), solidBox.CornerMin().Y(), solidZmin},
+                                             {solidBox.CornerMax().X(), solidBox.CornerMax().Y(), solidZmax}};
+        for (const support::SupportDefinition& s : m_interferenceSupports) {
+            if (s.suppressed) {
+                continue;
+            }
+            const layout::WorldAabbMm w = support::worldAabbOf(s);
+            if (w.max.z > solidZmax + 1.0e-9) {
+                result.status = TaskPackCheckStatus::InterferenceFailed;
+                result.message = "逐根支撑超出实体顶面，不得导出;per-support-solid-interference";
+                return result;
+            }
+            if (!layout::aabbsCollide(solidWorld, w)) {
+                continue;
+            }
+            // 并集 min.z==0 不得放过其中浮空单根。
+            if (w.min.z > 1.0e-6) {
+                result.status = TaskPackCheckStatus::InterferenceFailed;
+                result.message = "逐根支撑浮空且与实体包围盒交叉，不得导出;per-support-solid-interference";
+                return result;
+            }
+            if (support::supportPenetratesSolidAboveAttachmentBand(s, m_interferenceSolidMm, solidZmin)) {
+                result.status = TaskPackCheckStatus::InterferenceFailed;
+                result.message = "逐根支撑柱身进入实体内部，不得导出;per-support-solid-interference;"
+                                 "classifier-in-above-attachment-band";
+                return result;
+            }
+        }
     }
 
     result.status = TaskPackCheckStatus::Pass;

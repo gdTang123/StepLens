@@ -447,6 +447,62 @@ TEST(SlmSupportPlan, CompensationMeshSameBottomDifferentOverhangYieldsDifferentS
     EXPECT_EQ(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
 }
 
+// 网格驱动：柱身边缘进入实体、中心线仍在空腔 → InterferenceFailed 且不得导出。
+// 仅采中心线会漏判；不得与中心穿入测例互相替代。
+TEST(SlmSupportPlan, MeshDrivenColumnEdgePenetrationCenterInCavityFails) {
+    const double tx = 90.0;
+    const double ty = 100.0;
+    const double tz = 14.0;
+    const TopoDS_Shape overhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    steplens::slm::layout::PlacedPart part;
+    part.id = "edge-penetrate";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    ASSERT_TRUE(plan.check().mayExport()) << plan.check().message;
+
+    // 左垫块 x∈[tx,tx+10]；间隙 (tx+10,tx+30)。中心 tx+20，半宽 11 → 左缘 tx+9 入垫块。
+    // 顶低于桥下表面（tz+6），避免中心线穿桥；仅边缘入垫块实体。
+    const auto edgeBox = steplens::slm::layout::makeBoxFromOrigin(22.0, 8.0, tz + 4.0);
+    steplens::slm::layout::RigidPoseMm edgePose;
+    edgePose.translation = {tx + 20.0 - 11.0, ty + 6.0, 0.0};
+
+    std::string keepId;
+    for (const auto& s : plan.supports()) {
+        if (keepId.empty()) {
+            keepId = s.id;
+            continue;
+        }
+        ASSERT_TRUE(plan.suppress(s.id));
+    }
+    ASSERT_FALSE(keepId.empty());
+    ASSERT_TRUE(plan.setGeometry(keepId, edgeBox, edgePose));
+
+    const auto world = steplens::slm::support::worldAabbOf(*plan.find(keepId));
+    EXPECT_NEAR(world.min.z, 0.0, 1.0e-6);
+    EXPECT_LT(world.max.z, tz + 6.0);
+    const double cx = 0.5 * (world.min.x + world.max.x);
+    EXPECT_GT(cx, tx + 10.0);
+    EXPECT_LT(cx, tx + 30.0);
+    EXPECT_LT(world.min.x, tx + 10.0);
+
+    const auto result = plan.check();
+    EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed)
+        << result.message;
+    EXPECT_NE(result.message.find("classifier-in-above-attachment-band"), std::string::npos)
+        << result.message;
+    EXPECT_FALSE(result.mayExport());
+}
+
 // 网格驱动：自底板升起、顶面不超过实体顶，但柱身在高于近底附着带处进入实体 → InterferenceFailed。
 // 近底单点采样会漏判（中心在底空腔）；既有浮空/撑出顶面失败测例不能代替本条。
 TEST(SlmSupportPlan, MeshDrivenFloorRisePenetrationAboveAttachmentBandFails) {

@@ -34,11 +34,17 @@ struct SupportCheckResult {
     }
 };
 
+// 附着带以上：沿支撑柱身截面（中心 + 角部/边中点）对实体做内外分类。
+// 仅采中心线会漏判「边缘入实体、中心在空腔」；合法底面附着（顶贴 zmin）不进入本闸。
+// 供 SupportCheck 与 TaskPack 共用；不得以「自底板升起」代替本判定。
+[[nodiscard]] bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
+                                                             const TopoDS_Shape& solid, double footprintZmin);
+
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
 // footprintShape 非空时：贴近全局 zmin 的支撑顶面 XY 须落在近底水平轮廓内（方案 S；不得靠世界 AABB
 // 底面矩形过闸）。compensationMeshDriven=true：额外校核顶面到补偿实体表面贴合；顶面贴合更高悬垂
-// 下表面时不得仅因未贴近全局 zmin 被拒，也不得仅因与世界 AABB 体积交叉误杀空腔柱；须沿支撑高度对
-// 实体做内外分类闭门明显穿入。包络/明显干涉闸不得关闭。
+// 下表面时不得仅因未贴近全局 zmin 被拒，也不得仅因与世界 AABB 体积交叉误杀空腔柱；须沿支撑柱身截面
+// 对实体做内外分类闭门明显穿入。包络/明显干涉闸不得关闭。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                                const std::vector<SupportDefinition>& supports,
                                                const TopoDS_Shape* footprintShapeMm = nullptr,
