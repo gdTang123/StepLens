@@ -806,12 +806,185 @@ TEST(SlmSupportPlan, FirstPassMeshKeepsOverhangWhenPartSitsOnPlate) {
     EXPECT_NEAR(maxTop, 6.0, 1.0);
     EXPECT_TRUE(plan.check().mayExport()) << plan.check().message;
 
-    // 方案 Q 第二遍贴板仍提前返回 0，证明本刀未把 Q 改成第一遍口径。
-    steplens::slm::support::SupportPlan qPlan;
-    qPlan.setFixturePart(part);
-    qPlan.setPlacedFixtureShapeMm(overhang);
-    EXPECT_EQ(qPlan.generateFromCompensationMesh(), 0u);
-    EXPECT_FALSE(qPlan.lastGenerateMeshDriven());
+    // 方案 T 改口径（非方案 R 回归）：第二遍贴板悬垂须布置支撑，顶面落到悬垂下表面。
+    steplens::slm::support::SupportPlan tPlan;
+    tPlan.setFixturePart(part);
+    tPlan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(tPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(tPlan.lastGenerateMeshDriven());
+    EXPECT_FALSE(tPlan.lastGenerateMeshFailed());
+    double tMaxTop = -1.0e9;
+    for (const auto& s : tPlan.exportableSupports()) {
+        tMaxTop = std::max(tMaxTop, steplens::slm::support::worldAabbOf(s).max.z);
+    }
+    EXPECT_NEAR(tMaxTop, 6.0, 1.0);
+    EXPECT_TRUE(tPlan.check().mayExport()) << tPlan.check().message;
+    const auto tBytes = tPlan.serializeForSave();
+    const std::string tText(tBytes.begin(), tBytes.end());
+    EXPECT_NE(tText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(tText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos);
+    EXPECT_EQ(tText.find(steplens::slm::support::kRealFirstPassMeshSupportMin), std::string::npos);
+    EXPECT_NE(tText.find("not-calibrated"), std::string::npos);
+    EXPECT_NE(tText.find("not-compensation-effect"), std::string::npos);
+    EXPECT_NE(tText.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    EXPECT_NE(tText.find("not-machine-ready"), std::string::npos);
+}
+
+// 方案 T Out 1：贴板补偿体有高于底板的悬垂 → 第二遍生成支撑，顶面落到悬垂下表面。
+TEST(SlmSupportPlan, SecondPassPlateOverhangKeepsSupports) {
+    const double tx = 92.0;
+    const double ty = 102.0;
+    const double tz = 0.0;
+    const TopoDS_Shape overhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    EXPECT_NEAR(zmin, 0.0, 1.0e-6);
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "second-plate-overhang";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    EXPECT_FALSE(plan.lastGenerateFirstPassMeshDriven());
+
+    double maxTop = -1.0e9;
+    for (const auto& s : plan.exportableSupports()) {
+        const auto w = steplens::slm::support::worldAabbOf(s);
+        EXPECT_NEAR(w.min.z, 0.0, 1.0e-6);
+        maxTop = std::max(maxTop, w.max.z);
+    }
+    EXPECT_NEAR(maxTop, 6.0, 1.0);
+    // Out 3（支撑侧）：贴板悬垂不得因空支撑停在 EmptyActiveSet（包络 min.z<0 另论，本测不改包络）。
+    EXPECT_NE(plan.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet);
+    EXPECT_TRUE(plan.check().mayExport()) << plan.check().message;
+}
+
+// 方案 T Out 2：两个贴板补偿体 AABB 接近、悬垂下表面不同 → 第二遍支撑集合可测不同。
+TEST(SlmSupportPlan, SecondPassPlateSameAabbDifferentOverhangYieldsDifferentSupports) {
+    const double tx = 88.0;
+    const double ty = 98.0;
+    const double tz = 0.0;
+    const TopoDS_Shape lowOverhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+    const TopoDS_Shape highOverhang = translateShapeMm(twoPadOverhangLocalMm(8.0, 2.0), tx, ty, tz);
+
+    double ax0 = 0, ay0 = 0, az0 = 0, ax1 = 0, ay1 = 0, az1 = 0;
+    double bx0 = 0, by0 = 0, bz0 = 0, bx1 = 0, by1 = 0, bz1 = 0;
+    aabbOfShape(lowOverhang, &ax0, &ay0, &az0, &ax1, &ay1, &az1);
+    aabbOfShape(highOverhang, &bx0, &by0, &bz0, &bx1, &by1, &bz1);
+    EXPECT_NEAR(ax0, bx0, 1.0e-3);
+    EXPECT_NEAR(ay0, by0, 1.0e-3);
+    EXPECT_NEAR(az0, bz0, 1.0e-3);
+    EXPECT_NEAR(ax1, bx1, 1.0e-3);
+    EXPECT_NEAR(ay1, by1, 1.0e-3);
+    EXPECT_NEAR(az1, bz1, 1.0e-3);
+    EXPECT_NEAR(az0, 0.0, 1.0e-6);
+
+    auto partFor = [&](const TopoDS_Shape& shape, const char* id) {
+        double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+        aabbOfShape(shape, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+        steplens::slm::layout::PlacedPart part;
+        part.id = id;
+        part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+        part.pose.translation = {xmin, ymin, zmin};
+        part.pose.yawRadians = 0.0;
+        return part;
+    };
+
+    steplens::slm::support::SupportPlan lowPlan;
+    lowPlan.setFixturePart(partFor(lowOverhang, "plate-overhang-low"));
+    lowPlan.setPlacedFixtureShapeMm(lowOverhang);
+    ASSERT_GE(lowPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(lowPlan.lastGenerateMeshDriven());
+
+    steplens::slm::support::SupportPlan highPlan;
+    highPlan.setFixturePart(partFor(highOverhang, "plate-overhang-high"));
+    highPlan.setPlacedFixtureShapeMm(highOverhang);
+    ASSERT_GE(highPlan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(highPlan.lastGenerateMeshDriven());
+
+    auto maxTopZ = [](const std::vector<steplens::slm::support::SupportDefinition>& supports) {
+        double mz = -1.0e9;
+        for (const auto& s : supports) {
+            mz = std::max(mz, steplens::slm::support::worldAabbOf(s).max.z);
+        }
+        return mz;
+    };
+    const double lowTop = maxTopZ(lowPlan.exportableSupports());
+    const double highTop = maxTopZ(highPlan.exportableSupports());
+    EXPECT_NEAR(lowTop, 6.0, 1.0);
+    EXPECT_NEAR(highTop, 8.0, 1.0);
+    EXPECT_GT(std::abs(highTop - lowTop), 1.0);
+    EXPECT_TRUE(lowPlan.exportableSupports().size() != highPlan.exportableSupports().size() ||
+                std::abs(highTop - lowTop) > 1.0);
+}
+
+// 签署澄清 2：位姿 translation.z>0，但补偿实体世界底面不高于 0 时，第二遍仍须布置悬垂支撑
+// （旧口径：MainDataFlow 不跳过调用，但 SupportPlan 368 仍提前返回）。
+TEST(SlmSupportPlan, SecondPassPoseLiftedButSolidBottomOnPlateKeepsOverhang) {
+    const double tx = 94.0;
+    const double ty = 104.0;
+    const double solidTz = 0.0;
+    const TopoDS_Shape overhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, solidTz);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    EXPECT_NEAR(zmin, 0.0, 1.0e-6);
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "pose-z-gt0-solid-on-plate";
+    // 第一遍位姿 translation.z>0，局部盒 min.z 为负 → 世界底面仍为 0。
+    part.pose.translation = {xmin, ymin, 2.0};
+    part.localBox = {{0.0, 0.0, -2.0}, {xmax - xmin, ymax - ymin, zmax - 2.0}};
+    part.pose.yawRadians = 0.0;
+    EXPECT_GT(part.pose.translation.z, 0.0);
+    EXPECT_LE(part.localBox.min.z + part.pose.translation.z, 0.0);
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    double maxTop = -1.0e9;
+    for (const auto& s : plan.exportableSupports()) {
+        maxTop = std::max(maxTop, steplens::slm::support::worldAabbOf(s).max.z);
+    }
+    EXPECT_NEAR(maxTop, 6.0, 1.0);
+    EXPECT_TRUE(plan.check().mayExport()) << plan.check().message;
+}
+
+// 方案 T Out 5：贴板且无高于底板的悬垂簇 → 空结果，EmptyActiveSet 挡住；不得写正向标记。
+TEST(SlmSupportPlan, SecondPassPlateNoOverhangEmptyActiveSetBlocks) {
+    const double tx = 96.0;
+    const double ty = 106.0;
+    const double tz = 0.0;
+    const TopoDS_Shape solid = elevatedBoxSolidMm(40.0, 20.0, 10.0, tx, ty, tz);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(solid, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    EXPECT_NEAR(zmin, 0.0, 1.0e-6);
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "second-plate-no-overhang";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(solid);
+    EXPECT_EQ(plan.generateFromCompensationMesh(), 0u);
+    EXPECT_FALSE(plan.lastGenerateMeshDriven());
+    EXPECT_FALSE(plan.lastGenerateMeshFailed()) << "plate + no overhang must not be marked mesh-failed";
+    EXPECT_EQ(plan.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet);
+    EXPECT_FALSE(plan.check().mayExport());
+    const auto bytes = plan.serializeForSave();
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_EQ(text.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
 }
 
 TEST(SlmSupportPlan, FirstPassMeshFailureKeepsNegativeMarker) {
