@@ -12,6 +12,7 @@
 #include "slm/ui/OpenedDocumentShape.h"
 #include "slm/workflow/MainDataFlow.h"
 
+#include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -19,6 +20,7 @@
 #include <Bnd_Box.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <STEPControl_Writer.hxx>
+#include <TopoDS_Shape.hxx>
 #include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
@@ -138,6 +140,39 @@ steplens::slm::support::SupportDefinition oldWorldAabbPrism(const steplens::slm:
     support.pose.translation = {cx - 0.5 * sectionX, cy - 0.5 * sectionY, 0.0};
     support.pose.yawRadians = 0.0;
     return support;
+}
+
+// 与 SupportPlanTest 同构：近底两分离垫块 + 指定高度桥（悬垂下表面）。未验证。
+TopoDS_Shape twoPadOverhangLocalMm(double overhangZmin, double overhangThickness) {
+    const TopoDS_Shape left = BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape();
+    gp_Trsf rightMove;
+    rightMove.SetTranslation(gp_Vec(30.0, 0.0, 0.0));
+    BRepBuilderAPI_Transform rightX(BRepPrimAPI_MakeBox(10.0, 20.0, 10.0).Shape(), rightMove, Standard_True);
+    gp_Trsf bridgeMove;
+    bridgeMove.SetTranslation(gp_Vec(0.0, 0.0, overhangZmin));
+    BRepBuilderAPI_Transform bridgeX(BRepPrimAPI_MakeBox(40.0, 20.0, overhangThickness).Shape(), bridgeMove,
+                                     Standard_True);
+    BRepAlgoAPI_Fuse fusePads(left, rightX.Shape());
+    fusePads.Build();
+    BRepAlgoAPI_Fuse fuseAll(fusePads.Shape(), bridgeX.Shape());
+    fuseAll.Build();
+    return fuseAll.Shape();
+}
+
+bool writeShapeStep(const std::filesystem::path& path, const TopoDS_Shape& shape) {
+    STEPControl_Writer writer;
+    if (writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone) {
+        return false;
+    }
+    return writer.Write(pathUtf8(path).c_str()) == IFSelect_RetDone;
+}
+
+void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* zmin, double* xmax,
+                 double* ymax, double* zmax) {
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box);
+    box.SetGap(0.0);
+    box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
 }
 
 } // namespace
@@ -500,4 +535,191 @@ TEST(SlmOpenedShapeSupportMainDataFlow, OpenedWithoutShapeRejectsAtFirstSupport)
     EXPECT_FALSE(flow.secondPassSupportPlan().loftBodyContact());
     // opened 失败路径不得出现 shape-aware-layer-static。
     EXPECT_EQ(trace.find("shape-aware-layer-static"), std::string::npos);
+}
+
+// 方案 T 契约 Out 3（主流程）：贴板补偿实体有高于底板的悬垂，且包络未因 solidWorld.min.z<0 失败时，
+// opened 第二遍经 MainDataFlow 调用 generateFromCompensationMesh，不得因空支撑停在 EmptyActiveSet。
+// 未验证；非上机；非已校准；非产品验收。
+TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaMainDataFlow) {
+    const auto dir = tempDir();
+    const auto original = dir / "sup-plate-overhang-out3.step";
+    const auto midDir = dir / "mid-sup-plate-overhang-out3";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
+    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(6.0, 4.0)));
+
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    // liftZ=0 抽取后强制世界 zmin=0：STEP/熔合 AABB 微负 z 会被第一遍包络按 XY 拒绝。
+    const auto extracted =
+        steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
+    ASSERT_TRUE(extracted.has_value());
+
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
+    pose.translation.z = -local.min.z; // local.min.z + pose.z == 0（贴板）
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, pose);
+    ASSERT_TRUE(placed.has_value());
+
+    double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
+    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    EXPECT_NEAR(pz0, 0.0, 1e-3);
+    EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
+
+    steplens::slm::workflow::OpenedAabbFlowConfig cfg;
+    cfg.localBoxMm = local;
+    cfg.pose = pose;
+    cfg.placedShapeMm = *placed;
+    cfg.partId = "opened-step";
+    cfg.sourcePath = original;
+    cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(std::move(cfg));
+    const bool pathOk = flow.runMainPath();
+    const std::string trace = flow.serializeTrace();
+
+    ASSERT_TRUE(flow.hasCompensationSolidMm()) << trace;
+    double sx0 = 0, sy0 = 0, sz0 = 0, sx1 = 0, sy1 = 0, sz1 = 0;
+    aabbOfShape(flow.compensationSolidMm(), &sx0, &sy0, &sz0, &sx1, &sy1, &sz1);
+    // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
+    ASSERT_GE(sz0, 0.0) << "补偿实体底面低于 0 时不得把本测写成 Out 3 已贯通；min.z=" << sz0 << "\n" << trace;
+    EXPECT_NEAR(sz0, 0.0, 1.0);
+
+    // Out 3：须经 MainDataFlow 第二遍 generateFromCompensationMesh；不要求整路径 mayExport
+    // （足迹/干涉等校核失败仍属「校核失败」例外，不得改产品关闸）。
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondLayoutSupportCheck, false)) << trace;
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
+    EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos) << trace;
+
+    const auto& support2 = flow.secondPassSupportPlan();
+    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << trace;
+    EXPECT_FALSE(support2.lastGenerateMeshFailed()) << trace;
+    ASSERT_GE(support2.supportCount(), 1u) << trace;
+    ASSERT_FALSE(support2.exportableSupports().empty()) << support2.check().message;
+
+    const auto check2 = support2.check();
+    // 不得因支撑为空停在 EmptyActiveSet；足迹等校核失败时状态不是 EmptyActiveSet。
+    EXPECT_NE(check2.status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet)
+        << check2.message << "\n"
+        << trace;
+
+    double maxTop = -1.0e9;
+    for (const auto& s : support2.exportableSupports()) {
+        const auto w = steplens::slm::support::worldAabbOf(s);
+        EXPECT_NEAR(w.min.z, 0.0, 1.0e-3);
+        maxTop = std::max(maxTop, w.max.z);
+    }
+    // 支撑顶面落到高于底板的悬垂下表面（补偿分层取反后高度可变，只要求明显高于底板且不超过实体顶）。
+    EXPECT_GT(maxTop, 1.0) << trace;
+    EXPECT_LE(maxTop, sz1 + 1.0e-3) << trace;
+
+    // 区分主流程补偿网格驱动：SupportPlan 序列化在 meshDriven 时写正向标记（不依赖 mayExport）。
+    const auto supportBytes = support2.serializeForSave();
+    const std::string supportText(supportBytes.begin(), supportBytes.end());
+    EXPECT_NE(supportText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos)
+        << supportText;
+    EXPECT_NE(supportText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos)
+        << supportText;
+
+    if (pathOk && check2.mayExport()) {
+        EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos) << trace;
+        EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos) << trace;
+        EXPECT_EQ(trace.find("not-real-compensation-mesh-support"), std::string::npos) << trace;
+    } else {
+        // 校核失败时流程迹写 not-real-...；不得据此否认 generateFromCompensationMesh 已布置。
+        EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos) << trace;
+    }
+
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+}
+
+// 签署澄清 2（主流程探测）：第一遍 pose.z>0 且补偿实体世界底面不高于 0 时，须经 MainDataFlow
+// 布置悬垂支撑。不得只直接调用 generateFromCompensationMesh；不得改产品加测钩。
+// CI 实测：makeSecondPassPart 由补偿实体反算 localBox，分层取反后 solidWorld.min.z≈0.30>0，
+// 无法同时满足 pose.z>0 与 local.min.z+pose.z≤0。SupportPlan 侧澄清 2 已由
+// SecondPassPoseLiftedButSolidBottomOnPlateKeepsOverhang 覆盖。未验证。
+TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlateViaMainDataFlow) {
+    const auto dir = tempDir();
+    const auto original = dir / "sup-pose-z-gt0-solid-on-plate.step";
+    const auto midDir = dir / "mid-sup-pose-z-gt0-solid-on-plate";
+    std::filesystem::remove_all(midDir);
+    std::filesystem::create_directories(midDir);
+    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(6.0, 4.0)));
+
+    auto model = loadDocument(original);
+    ASSERT_TRUE(model);
+    const auto extracted =
+        steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
+    ASSERT_TRUE(extracted.has_value());
+
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm platePose = extracted->aabb.suggestedPose;
+    platePose.translation.z = -local.min.z;
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, platePose);
+    ASSERT_TRUE(placed.has_value());
+
+    constexpr double kPoseLiftZ = 2.0;
+    steplens::slm::layout::RigidPoseMm pose = platePose;
+    pose.translation.z += kPoseLiftZ;
+    local.min.z -= kPoseLiftZ;
+    local.max.z -= kPoseLiftZ;
+    ASSERT_GT(pose.translation.z, 0.0);
+    ASSERT_LE(local.min.z + pose.translation.z, 0.0);
+
+    steplens::slm::workflow::OpenedAabbFlowConfig cfg;
+    cfg.localBoxMm = local;
+    cfg.pose = pose;
+    cfg.placedShapeMm = *placed;
+    cfg.partId = "opened-step";
+    cfg.sourcePath = original;
+    cfg.openFormat = "step";
+    cfg.midProcessDirectory = midDir;
+
+    steplens::slm::workflow::MainDataFlow flow;
+    flow.configureFromOpenedAabbMm(std::move(cfg));
+    (void)flow.runMainPath();
+    const std::string trace = flow.serializeTrace();
+    ASSERT_TRUE(flow.hasCompensationSolidMm()) << trace;
+
+    double sx0 = 0, sy0 = 0, sz0 = 0, sx1 = 0, sy1 = 0, sz1 = 0;
+    aabbOfShape(flow.compensationSolidMm(), &sx0, &sy0, &sz0, &sx1, &sy1, &sz1);
+    const auto second = flow.secondPassSupportPlan().fixturePart();
+    ASSERT_TRUE(second.has_value()) << trace;
+    ASSERT_GT(second->pose.translation.z, 0.0);
+    const double solidBottomFromPart = second->localBox.min.z + second->pose.translation.z;
+
+    // 无补偿实体注入测钩：第二遍底面由补偿取反实体决定；抬离后无法构造澄清 2 组合。
+    if (!(sz0 <= 0.0) || !(solidBottomFromPart <= 0.0)) {
+        model.reset();
+        EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
+        GTEST_SKIP() << "阻塞（签署澄清 2 / MainDataFlow）：无法在不改产品逻辑、不加测钩下，"
+                        "把补偿实体设成 pose.translation.z>0 且世界底面≤0。"
+                        " makeSecondPassPart 由补偿实体反算 localBox；分层取反后实际"
+                        " solidWorld.min.z="
+                     << sz0 << " local.min.z+pose.z=" << solidBottomFromPart
+                     << "。相关源码：MainDataFlow.cpp makeSecondPassPart / runSecondPassChecks；"
+                        "SupportPlan.cpp appendSupportsFromDownwardMesh zmin 提前返回。"
+                        "SupportPlan 侧已有 SecondPassPoseLiftedButSolidBottomOnPlateKeepsOverhang。";
+    }
+
+    // 若将来补偿底面能保持≤0，则继续按澄清 2 断言主流程悬垂支撑。
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondLayoutSupportCheck, false)) << trace;
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
+    const auto& support2 = flow.secondPassSupportPlan();
+    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << trace;
+    ASSERT_GE(support2.exportableSupports().size(), 1u) << support2.check().message;
+    EXPECT_NE(support2.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet);
+    const auto supportBytes = support2.serializeForSave();
+    const std::string supportText(supportBytes.begin(), supportBytes.end());
+    EXPECT_NE(supportText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos);
+    EXPECT_NE(supportText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    (void)sx1;
+    (void)sy1;
+    (void)sz1;
+
+    model.reset();
+    EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
 }
