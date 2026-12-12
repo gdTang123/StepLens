@@ -2,6 +2,7 @@
 
 #include "slm/ui/ProcessOverlayChannel.h"
 #include "slm/ui/SlicePreviewSectionPanel.h"
+#include "slm/ui/TaskPackPlateLayoutPanel.h"
 #include "slm/ui/TaskPackRolePreviewPanel.h"
 
 #include <QCheckBox>
@@ -24,9 +25,10 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
     layout->addWidget(m_banner);
 
     auto* note = new QLabel(
-        QStringLiteral("本面板含成形缸参考、opened 内部切片预览截面，以及任务包三角色工艺几何只读投影。"
+        QStringLiteral("本面板含成形缸参考、opened 内部切片预览截面、任务包三角色工艺几何只读投影，"
+                       "以及成形缸内排版位置只读俯视。"
                        "切片预览是内部预览，不是上机层片；三角色 STL 只作几何交换，不是上机文件。"
-                       "不含排版、自动支撑编辑或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
+                       "不含排版编辑、自动支撑编辑或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
         this);
     note->setObjectName(QStringLiteral("slmWorkbenchNote"));
     note->setWordWrap(true);
@@ -47,6 +49,9 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
 
     m_taskPackRolePreviewPanel = new TaskPackRolePreviewPanel(this);
     layout->addWidget(m_taskPackRolePreviewPanel, 1);
+
+    m_taskPackPlateLayoutPanel = new TaskPackPlateLayoutPanel(this);
+    layout->addWidget(m_taskPackPlateLayoutPanel, 1);
 
     rebuildEnvelopeLabels();
     if (m_channel != nullptr) {
@@ -70,6 +75,27 @@ TaskPackRolePreviewPanel* SlmWorkbenchPanel::taskPackRolePreviewPanel() const no
     return m_taskPackRolePreviewPanel;
 }
 
+TaskPackPlateLayoutPanel* SlmWorkbenchPanel::taskPackPlateLayoutPanel() const noexcept {
+    return m_taskPackPlateLayoutPanel;
+}
+
+void SlmWorkbenchPanel::syncPlateLayoutFromRolePreview() {
+    if (m_taskPackPlateLayoutPanel == nullptr) {
+        return;
+    }
+    if (m_taskPackRolePreviewPanel == nullptr) {
+        m_taskPackPlateLayoutPanel->clearPreview();
+        return;
+    }
+    // 复用方案 W 已加载几何；不得另造网格、不得再读目录另解析。
+    const auto& geometry = m_taskPackRolePreviewPanel->geometrySet();
+    if (!geometry.has_value()) {
+        m_taskPackPlateLayoutPanel->clearPreview();
+        return;
+    }
+    m_taskPackPlateLayoutPanel->setGeometrySet(*geometry);
+}
+
 void SlmWorkbenchPanel::setOpenedSlicePreviewTaskPackDirectory(
     const std::filesystem::path& taskPackDirectory) {
     if (m_slicePreviewPanel != nullptr) {
@@ -78,6 +104,7 @@ void SlmWorkbenchPanel::setOpenedSlicePreviewTaskPackDirectory(
     if (m_taskPackRolePreviewPanel != nullptr) {
         m_taskPackRolePreviewPanel->setTaskPackDirectory(taskPackDirectory);
     }
+    syncPlateLayoutFromRolePreview();
 }
 
 void SlmWorkbenchPanel::clearOpenedSlicePreview() {
@@ -86,6 +113,9 @@ void SlmWorkbenchPanel::clearOpenedSlicePreview() {
     }
     if (m_taskPackRolePreviewPanel != nullptr) {
         m_taskPackRolePreviewPanel->clearPreview();
+    }
+    if (m_taskPackPlateLayoutPanel != nullptr) {
+        m_taskPackPlateLayoutPanel->clearPreview();
     }
 }
 
