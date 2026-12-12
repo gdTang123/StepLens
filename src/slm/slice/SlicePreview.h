@@ -57,7 +57,7 @@ public:
     [[nodiscard]] const std::vector<SliceLayer>& layers() const noexcept;
     [[nodiscard]] const SliceLayer* layerAt(std::size_t index) const noexcept;
 
-    // 当前切片几何的世界 AABB（棱柱并集、或形体包围盒并支撑棱柱世界盒）。
+    // 当前切片几何的世界 AABB（棱柱并集或形体包围盒；有放置形体时不含支撑）。
     [[nodiscard]] layout::WorldAabbMm overallAabb() const;
 
     // 仅包络尺寸/范围校核（可不依赖层序），用于避免顶满件先生成数千层。

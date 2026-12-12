@@ -215,18 +215,9 @@ layout::WorldAabbMm SlicePreview::placedShapeAabb() const {
 }
 
 layout::WorldAabbMm SlicePreview::overallAabb() const {
+    // 有放置形体时只返回该形体包围盒（与基线一致）；层范围另由 layerRangeZ* 覆盖支撑。
     if (hasPlacedShapeMm()) {
-        layout::WorldAabbMm out = placedShapeAabb();
-        for (const SupportPrismMm& prism : m_supportPrisms) {
-            const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(prism.localBox, prism.pose);
-            out.min.x = std::min(out.min.x, world.min.x);
-            out.min.y = std::min(out.min.y, world.min.y);
-            out.min.z = std::min(out.min.z, world.min.z);
-            out.max.x = std::max(out.max.x, world.max.x);
-            out.max.y = std::max(out.max.y, world.max.y);
-            out.max.z = std::max(out.max.z, world.max.z);
-        }
-        return out;
+        return aabbFromShape(m_placedShapeMm);
     }
     layout::WorldAabbMm out{};
     bool first = true;
@@ -425,7 +416,8 @@ void SlicePreview::rebuildLayersFromPlacedShape() {
         return;
     }
 
-    // 顶满 / 超包络件：不在包络失败前生成数千层。包络用并集 AABB；层下界不写死 0。
+    // 顶满 / 超包络件：不在包络失败前生成数千层。
+    // 提前返回读 overallAabb（仅放置形体）；层范围另用 layerRangeZ*。
     const EnvelopeVerdict extents = checkConservativeAabbExtentsMm(aabb.sizeX(), aabb.sizeY(), aabb.sizeZ());
     if (extents != EnvelopeVerdict::Accept || aabb.max.z >= BuildEnvelopeMm::kHeightZ || aabb.min.z < 0.0) {
         return;
