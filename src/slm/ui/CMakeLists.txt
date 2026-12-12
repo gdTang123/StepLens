@@ -1,4 +1,4 @@
-# WP-HOOK：停靠面板、成形缸参考、工艺层叠加通道、opened 内部切片预览最小截面显示。
+# WP-HOOK：停靠面板、成形缸参考、工艺层叠加通道、opened 内部切片预览、任务包三角色只读投影。
 # 只读 AABB / 形体拷贝适配器。禁止链 occt_vis / TKOpenGl。
 steplens_add_module(slm_ui
     ProcessOverlayChannel.cpp
@@ -13,6 +13,12 @@ steplens_add_module(slm_ui
     SlicePreviewSectionCanvas.h
     SlicePreviewSectionPanel.cpp
     SlicePreviewSectionPanel.h
+    TaskPackRoleGeometry.cpp
+    TaskPackRoleGeometry.h
+    TaskPackRoleMeshCanvas.cpp
+    TaskPackRoleMeshCanvas.h
+    TaskPackRolePreviewPanel.cpp
+    TaskPackRolePreviewPanel.h
     SlmWorkbenchPanel.cpp
     SlmWorkbenchPanel.h)
 target_link_libraries(steplens_slm_ui PUBLIC

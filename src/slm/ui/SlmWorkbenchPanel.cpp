@@ -2,6 +2,7 @@
 
 #include "slm/ui/ProcessOverlayChannel.h"
 #include "slm/ui/SlicePreviewSectionPanel.h"
+#include "slm/ui/TaskPackRolePreviewPanel.h"
 
 #include <QCheckBox>
 #include <QLabel>
@@ -10,7 +11,7 @@
 namespace steplens::slm::ui {
 
 QString SlmWorkbenchPanel::frameworkTitle() {
-    return QStringLiteral("SLM 参考与内部切片预览 — 非上机");
+    return QStringLiteral("SLM 参考、内部切片与工艺几何预览 — 非上机");
 }
 
 SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* parent)
@@ -22,11 +23,11 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
     m_banner->setWordWrap(true);
     layout->addWidget(m_banner);
 
-    auto* note =
-        new QLabel(QStringLiteral("本面板含成形缸参考与 opened 内部切片预览的最小截面显示。"
-                                  "切片预览是内部预览，不是上机层片。"
-                                  "不含排版、自动支撑编辑或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
-                   this);
+    auto* note = new QLabel(
+        QStringLiteral("本面板含成形缸参考、opened 内部切片预览截面，以及任务包三角色工艺几何只读投影。"
+                       "切片预览是内部预览，不是上机层片；三角色 STL 只作几何交换，不是上机文件。"
+                       "不含排版、自动支撑编辑或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
+        this);
     note->setObjectName(QStringLiteral("slmWorkbenchNote"));
     note->setWordWrap(true);
     layout->addWidget(note);
@@ -43,6 +44,9 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
 
     m_slicePreviewPanel = new SlicePreviewSectionPanel(this);
     layout->addWidget(m_slicePreviewPanel, 1);
+
+    m_taskPackRolePreviewPanel = new TaskPackRolePreviewPanel(this);
+    layout->addWidget(m_taskPackRolePreviewPanel, 1);
 
     rebuildEnvelopeLabels();
     if (m_channel != nullptr) {
@@ -62,19 +66,27 @@ SlicePreviewSectionPanel* SlmWorkbenchPanel::slicePreviewSectionPanel() const no
     return m_slicePreviewPanel;
 }
 
+TaskPackRolePreviewPanel* SlmWorkbenchPanel::taskPackRolePreviewPanel() const noexcept {
+    return m_taskPackRolePreviewPanel;
+}
+
 void SlmWorkbenchPanel::setOpenedSlicePreviewTaskPackDirectory(
     const std::filesystem::path& taskPackDirectory) {
-    if (m_slicePreviewPanel == nullptr) {
-        return;
+    if (m_slicePreviewPanel != nullptr) {
+        m_slicePreviewPanel->setTaskPackDirectory(taskPackDirectory);
     }
-    m_slicePreviewPanel->setTaskPackDirectory(taskPackDirectory);
+    if (m_taskPackRolePreviewPanel != nullptr) {
+        m_taskPackRolePreviewPanel->setTaskPackDirectory(taskPackDirectory);
+    }
 }
 
 void SlmWorkbenchPanel::clearOpenedSlicePreview() {
-    if (m_slicePreviewPanel == nullptr) {
-        return;
+    if (m_slicePreviewPanel != nullptr) {
+        m_slicePreviewPanel->clearPreview();
     }
-    m_slicePreviewPanel->clearPreview();
+    if (m_taskPackRolePreviewPanel != nullptr) {
+        m_taskPackRolePreviewPanel->clearPreview();
+    }
 }
 
 void SlmWorkbenchPanel::setEnvelopeReferenceChecked(bool checked) {

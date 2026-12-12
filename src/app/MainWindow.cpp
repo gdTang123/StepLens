@@ -947,7 +947,7 @@ void MainWindow::tryRunOpenedMainPathOnce() {
     // 方案 M/N：默认不注入 midProcessDirectory / taskPackDirectory；空目录走 L 与 N 自动解析。
     // 即使成功也不得宣传补偿效果 / 上机 / 第 1 或第 3 项无条件闭合；本机绿 ≠ 产品验收。
     // mayExport ≠ 已落盘；taskPackSaved 才表示任务包写出（未验证；非上机；仅几何交换）。
-    // 方案 V：MainDataFlow 返回后销毁；须把该次 taskPackDirectory 交给内部切片预览显示。
+    // 方案 V/W：MainDataFlow 返回后销毁；须把该次 taskPackDirectory 交给内部切片与三角色只读预览。
     const auto outcome =
         app::runOpenedMainPathAfterShapeReady(*m_treeDocument, nodeId, m_currentOpenPath, format);
     if (outcome.skippedNoPlacedShape) {
@@ -957,7 +957,7 @@ void MainWindow::tryRunOpenedMainPathOnce() {
     if (outcome.ok && outcome.mayExport && outcome.taskPackSaved) {
         Log::info("opened-mainpath-wire saved task pack (unverified; not machine-ready; "
                   "STL geometry exchange only; process mid BREP ≠ machine-ready)");
-        // 保留该次任务包目录，供面板读取 slice-preview-opened-brep.txt；不得销毁后重切。
+        // 保留该次任务包目录，供面板读切片预览与三角色 STL；不得销毁后重切或另造网格。
         m_lastOpenedSlicePreviewTaskPackDirectory = outcome.taskPackDirectory;
         applyOpenedSlicePreviewToPanelIfReady();
         return;
@@ -1099,7 +1099,7 @@ void MainWindow::applyOpenedSlicePreviewToPanelIfReady() {
     if (m_slmPanel == nullptr || m_lastOpenedSlicePreviewTaskPackDirectory.empty()) {
         return;
     }
-    // 读该次保存的内部切片预览记录；不重切打开件、不合成 AABB、不另造轮廓。
+    // 读该次保存的内部切片预览与三角色 STL；不重切打开件、不另造网格、不补画被抑制支撑。
     m_slmPanel->setOpenedSlicePreviewTaskPackDirectory(m_lastOpenedSlicePreviewTaskPackDirectory);
 }
 
