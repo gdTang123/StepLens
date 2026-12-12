@@ -3,7 +3,8 @@ add_executable(steplens_slm_ui_tests
     SlmWorkbenchPanelTest.cpp
     OpenedDocumentAabbTest.cpp
     OpenedDocumentShapeTest.cpp
-    OpenedSlicePreviewRecordTest.cpp)
+    OpenedSlicePreviewRecordTest.cpp
+    TaskPackRoleGeometryTest.cpp)
 target_include_directories(steplens_slm_ui_tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(steplens_slm_ui_tests PRIVATE
     steplens::slm_ui
