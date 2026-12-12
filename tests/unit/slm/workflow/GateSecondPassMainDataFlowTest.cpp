@@ -233,7 +233,9 @@ TEST(SlmGateSecondPass, OpenedSuccessKeepsCompensationSolidMarkers) {
     EXPECT_NE(trace.find("not-full-auto-regen"), std::string::npos);
     EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos);
     EXPECT_NE(trace.find("not-loft-body-contact"), std::string::npos);
-    EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos);
+    EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos);
+    EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos);
+    EXPECT_EQ(trace.find("not-real-compensation-mesh-support"), std::string::npos);
     EXPECT_NE(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_NE(trace.find("slice-compensation-solid"), std::string::npos);
     EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos);

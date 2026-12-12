@@ -195,7 +195,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
     EXPECT_NE(trace.find("not-loft-prism-fallback"), std::string::npos);
     EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos);
     EXPECT_NE(trace.find("not-loft-body-contact"), std::string::npos);
-    EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos);
+    EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos);
+    EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos);
+    EXPECT_EQ(trace.find("not-real-compensation-mesh-support"), std::string::npos);
     // 旧 loft 交付标记（避免与 not-loft-body-contact 子串误匹配）。
     EXPECT_EQ(trace.find("contact-loft-outline-not-loft-world-aabb"), std::string::npos);
     EXPECT_NE(trace.find("second-layout-support-check"), std::string::npos);
@@ -388,14 +390,16 @@ TEST(SlmOpenedShapeSupportMainDataFlow, CylinderSupportInsideCircleNotAabbRect) 
     EXPECT_GE(topCount, 4);
 
     // 流内第二遍支撑顶面亦须落在放样局部盒（过程几何底面矩形）内。
-    const auto& s2 = support2.exportableSupports().front();
+    // 注意：exportableSupports() 返回临时 vector，不可绑 const& 到 front()。
+    const steplens::slm::support::SupportDefinition s2 = support2.exportableSupports().front();
     for (const auto& lc :
          {steplens::slm::layout::Vec3Mm{s2.localBox.min.x, s2.localBox.min.y, s2.localBox.max.z},
           steplens::slm::layout::Vec3Mm{s2.localBox.max.x, s2.localBox.min.y, s2.localBox.max.z},
           steplens::slm::layout::Vec3Mm{s2.localBox.max.x, s2.localBox.max.y, s2.localBox.max.z},
           steplens::slm::layout::Vec3Mm{s2.localBox.min.x, s2.localBox.max.y, s2.localBox.max.z}}) {
         const auto w = steplens::slm::layout::transformLocalPointYaw(lc, s2.pose);
-        EXPECT_TRUE(pointInRotatedRect(w.x, w.y, loftPart->localBox, loftPart->pose, 1e-3));
+        EXPECT_TRUE(pointInRotatedRect(w.x, w.y, loftPart->localBox, loftPart->pose, 1e-3))
+            << "corner world=(" << w.x << "," << w.y << ")";
     }
 
     model.reset();

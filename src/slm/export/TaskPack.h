@@ -2,6 +2,9 @@
 
 #include "slm/common/TaskSession.h"
 #include "slm/export/TaskPackTypes.h"
+#include "slm/support/SupportTypes.h"
+
+#include <TopoDS_Shape.hxx>
 
 #include <cstdint>
 #include <filesystem>
@@ -20,6 +23,11 @@ public:
     // 为角色挂已生成的 ASCII STL 字节；envelopeAabb 仅用于包络/干涉检查。
     void setRoleMeshStl(TaskPackRole role, layout::WorldAabbMm envelopeAabb,
                         std::vector<std::uint8_t> asciiStlBytes);
+
+    // opened 自定义网格：逐根支撑 + 实体本身做穿入闭门（不得用并集 AABB「自底板升起」放行）。
+    void setSupportSolidInterferenceContext(const TopoDS_Shape& solidMm,
+                                            std::vector<support::SupportDefinition> supports);
+
     [[nodiscard]] const RoleMeshBox* role(TaskPackRole role) const noexcept;
 
     [[nodiscard]] TaskPackCheckResult check() const;
@@ -37,6 +45,10 @@ private:
     RoleMeshBox m_part;
     RoleMeshBox m_support;
     RoleMeshBox m_compensation;
+
+    bool m_hasInterferenceContext = false;
+    TopoDS_Shape m_interferenceSolidMm;
+    std::vector<support::SupportDefinition> m_interferenceSupports;
 };
 
 } // namespace steplens::slm::export_

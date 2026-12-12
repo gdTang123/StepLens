@@ -3,23 +3,35 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/layout/LayoutCheck.h"
 
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopAbs.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -159,38 +171,116 @@ bool supportTopCornersInsideFootprint(const SupportDefinition& support, const To
     return true;
 }
 
-// 附着带以上：支撑中心 XY 在 z=zmin+0.5+ε 若 SolidClassifier 为 IN，且支撑顶高于附着带 → 明显穿入。
-// 合法底面附着（顶贴 zmin、体在带下）不采样到带上内部，不得误杀。
+} // namespace
+
 bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support, const TopoDS_Shape& solid,
                                                double footprintZmin) {
     const layout::WorldAabbMm world = worldAabbOf(support);
+    // 合法底面附着短路：顶未高出全局底面附着带 → 不进入柱身穿入闸（不是失败开口）。
     if (!(world.max.z > footprintZmin + kAttachmentBandMm + 1e-9)) {
         return false;
     }
-    const double zProbe = footprintZmin + kAttachmentBandMm + 1.0e-3;
-    if (zProbe > world.max.z + 1e-9) {
-        return false;
+    const double zLo = footprintZmin + kAttachmentBandMm + 1.0e-3;
+    if (zLo > world.max.z + 1e-9) {
+        // 无法构造可靠柱身高度带：按干涉失败，不得当作不穿入。
+        return true;
     }
-    const double cx = 0.5 * (world.min.x + world.max.x);
-    const double cy = 0.5 * (world.min.y + world.max.y);
-    TopoDS_Shape classifyShape = solid;
-    if (classifyShape.ShapeType() != TopAbs_SOLID) {
-        TopExp_Explorer solidIt(classifyShape, TopAbs_SOLID);
-        if (!solidIt.More()) {
+    // 顶面附着带内留给贴合闸；柱身交集体积止于顶面以下附着带。
+    const double zHi = world.max.z - kAttachmentBandMm;
+    const double lx0 = support.localBox.min.x;
+    const double ly0 = support.localBox.min.y;
+    const double lx1 = support.localBox.max.x;
+    const double ly1 = support.localBox.max.y;
+    if (!(lx1 > lx0 + 1.0e-12) || !(ly1 > ly0 + 1.0e-12)) {
+        return true;
+    }
+    // 偏航绕 Z：世界 z = 局部 z + 平移 z。柱身高度限在附着带之上、顶面附着带之下。
+    const double tz = support.pose.translation.z;
+    double localZ0 = std::max(support.localBox.min.z, zLo - tz);
+    double localZ1 = std::min(support.localBox.max.z, zHi - tz);
+    if (!(localZ1 > localZ0 + 1.0e-9)) {
+        // 上下附着带重叠时仍在 zLo 处留一薄片，覆盖短柱自底穿入。
+        localZ0 = std::max(support.localBox.min.z, zLo - tz);
+        localZ1 = std::min(support.localBox.max.z, localZ0 + 1.0e-3);
+        if (!(localZ1 > localZ0 + 1.0e-12)) {
+            return true;
+        }
+    }
+
+    BRepPrimAPI_MakeBox boxMaker(gp_Pnt(lx0, ly0, localZ0), gp_Pnt(lx1, ly1, localZ1));
+    const TopoDS_Shape boxLocal = boxMaker.Shape();
+    if (boxLocal.IsNull()) {
+        return true;
+    }
+    gp_Trsf rotate;
+    if (std::abs(support.pose.yawRadians) > 1.0e-15) {
+        rotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), support.pose.yawRadians);
+    }
+    gp_Trsf translate;
+    translate.SetTranslation(
+        gp_Vec(support.pose.translation.x, support.pose.translation.y, support.pose.translation.z));
+    const gp_Trsf combined = translate.Multiplied(rotate);
+    BRepBuilderAPI_Transform placed(boxLocal, combined, Standard_True);
+    const TopoDS_Shape columnBody = placed.Shape();
+    if (columnBody.IsNull() || solid.IsNull()) {
+        return true;
+    }
+
+    BRepAlgoAPI_Common common(columnBody, solid);
+    common.Build();
+    if (!common.IsDone()) {
+        // 布尔未完成：无法得出可靠交集体积，按穿入失败闭门。
+        return true;
+    }
+    const TopoDS_Shape intersection = common.Shape();
+    // OCCT：布尔成功且两体无体积交时，Shape 通常为非 Null 空复合体，体积为 0。
+    // IsNull 表示结果句柄无效（运算失败/结果无效），不是「成功的空交集」。
+    if (intersection.IsNull()) {
+        return true;
+    }
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(intersection, props);
+    const double volume = props.Mass();
+    if (!std::isfinite(volume)) {
+        return true;
+    }
+    // 面接触或成功空交集：体积为 0 → 不穿入。负体积不得漏判（取绝对值）。
+    return std::abs(volume) > 1.0e-6;
+}
+
+namespace {
+
+// 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
+bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const TopoDS_Shape& solid,
+                                     double maxDistMm) {
+    const layout::Vec3Mm locals[5] = {
+        {support.localBox.min.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.min.y, support.localBox.max.z},
+        {support.localBox.max.x, support.localBox.max.y, support.localBox.max.z},
+        {support.localBox.min.x, support.localBox.max.y, support.localBox.max.z},
+        {0.5 * (support.localBox.min.x + support.localBox.max.x),
+         0.5 * (support.localBox.min.y + support.localBox.max.y), support.localBox.max.z},
+    };
+    for (const auto& local : locals) {
+        const auto w = layout::transformLocalPointYaw(local, support.pose);
+        const TopoDS_Vertex vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(w.x, w.y, w.z)).Vertex();
+        BRepExtrema_DistShapeShape dist(vertex, solid);
+        dist.Perform();
+        if (!dist.IsDone() || dist.NbSolution() < 1) {
             return false;
         }
-        classifyShape = solidIt.Current();
+        if (dist.Value() > maxDistMm + 1.0e-6) {
+            return false;
+        }
     }
-    BRepClass3d_SolidClassifier classifier(classifyShape);
-    classifier.Perform(gp_Pnt(cx, cy, zProbe), 1.0e-6);
-    return classifier.State() == TopAbs_IN;
+    return true;
 }
 
 } // namespace
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                  const std::vector<SupportDefinition>& supports,
-                                 const TopoDS_Shape* footprintShapeMm) {
+                                 const TopoDS_Shape* footprintShapeMm, bool compensationMeshDriven) {
     SupportCheckResult result;
     if (deviceId != ProcessWindowRecord::device()) {
         result.status = SupportCheckStatus::WrongDevice;
@@ -260,8 +350,11 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return failEnvelope(EnvelopeVerdict::RejectZTopFull, "支撑世界包围盒顶满 Z=420 mm");
         }
 
-        // opened：分类器 IN 须在「顶须贴 zmin」之前；否则 max.z>zmin+0.5 与贴顶前置互斥，枝不可达。
-        // 合法底面附着（顶在附着带内）不进入该采样，不得误杀。
+        const bool topNearGlobalZmin = std::abs(world.max.z - footprintZmin) <= kAttachmentBandMm + 1e-6;
+        const bool meshDrivenOverhangTop = compensationMeshDriven && hasFootprint && !topNearGlobalZmin;
+
+        // opened：柱身与实体交集体积须在近底「顶须贴 zmin」短路之前判定；合法底面附着不进入本闸。
+        // 空腔与实体穿入的区分依据实体体积关系，不得只靠有限采样点，也不得靠「自底板升起」放行。
         if (hasFootprint &&
             supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
             result.status = SupportCheckStatus::InterferenceFailed;
@@ -270,23 +363,35 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return result;
         }
 
-        if (clearInterferenceBeyondAttachment(world, partWorld)) {
+        // 近底方案 S：AABB 附着带外交叉仍失败。网格驱动且顶贴更高悬垂下表面时，
+        // 不得仅因与零件世界 AABB 体积交叉误杀空腔柱；穿入由上方交集体积闸闭门（包络闸不变）。
+        if (!meshDrivenOverhangTop && clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";
             return result;
         }
 
         if (hasFootprint) {
-            // 顶面附着带：未穿入内部时，支撑顶仍须贴近形体 zmin（方案 S 面接触）。
-            if (std::abs(world.max.z - footprintZmin) > kAttachmentBandMm + 1e-6) {
+            if (topNearGlobalZmin) {
+                // 方案 S：贴近底 zmin 的支撑继续要求近底轮廓足迹。
+                if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
+                                                      footprintFaces)) {
+                    result.status = SupportCheckStatus::FootprintFailed;
+                    result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
+                    return result;
+                }
+            } else if (!compensationMeshDriven) {
+                // 非网格路径不得把顶面抬到全局 zmin 附着带之外。
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
                 return result;
             }
-            if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
-                                                  footprintFaces)) {
+            // 网格驱动 + 更高悬垂顶面：不因未贴近全局 zmin 被拒；贴合闸在下方。
+        }
+        if (compensationMeshDriven && footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
+            if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {
                 result.status = SupportCheckStatus::FootprintFailed;
-                result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
+                result.message = "支撑顶面未贴合补偿实体下表面三角面（网格驱动贴合失败）";
                 return result;
             }
         }

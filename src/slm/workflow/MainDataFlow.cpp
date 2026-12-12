@@ -1047,9 +1047,6 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
         }
     }
 
-    layout::PlacedPart secondSizing = secondFull;
-    secondSizing.localBox = m_secondPassSupportSizingBox;
-
     bool compensationSolidReady = false;
     if (m_openedSource) {
         if (m_compensationSolidMm.IsNull()) {
@@ -1077,21 +1074,22 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
             return false;
         }
         if (regenerateSupports) {
-            m_support2.setFixturePart(secondSizing);
+            // 方案 Q：足迹来自补偿网格；夹具用完整实体盒钳制（不再用近底缩盒 40% 规则棱柱）。
+            m_support2.setFixturePart(secondFull);
             m_support2.setPlacedFixtureShapeMm(placedSolid);
             m_support2.setLoftBodyContact(false);
             if (!(secondFull.pose.translation.z > 0.0) &&
                 secondFull.localBox.min.z + secondFull.pose.translation.z <= 0.0) {
                 // 底面在 z=0：可能无支撑；仍以包络失败为主闸。
             } else {
-                (void)m_support2.generateEditableSupports();
+                // 不得走近平面拒绝后的 40% 规则棱柱。
+                (void)m_support2.generateFromCompensationMesh();
             }
         } else {
+            m_support2.setFixturePart(secondFull);
             m_support2.setPlacedFixtureShapeMm(placedSolid);
             m_support2.setLoftBodyContact(false);
         }
-        // 干涉/包络零件盒改回完整实体盒。
-        m_support2.setFixturePart(secondFull);
         compensationSolidReady = true;
         m_compensationSolidContact = true;
     } else {
@@ -1134,7 +1132,18 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
         if (!gate.empty()) {
             note << "; " << gate;
         }
-        note << "; compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
+        note << "; compensation-solid-contact;not-loft-body-contact";
+        if (ok && m_support2.lastGenerateMeshDriven()) {
+            note << "; real-compensation-mesh-support-min;compensation-solid-mesh-driven"
+                    ";not-calibrated;not-compensation-effect"
+                    ";not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready";
+        } else {
+            // 网格失败、回退未发生、或校核未过：不得写正向标记。
+            note << "; not-real-compensation-mesh-support";
+            if (m_support2.lastGenerateMeshFailed()) {
+                note << "; compensation-mesh-generate-failed";
+            }
+        }
         if (m_midBrepReloaded) {
             note << "; mid-brep-reloaded-compensation";
         }
@@ -1229,6 +1238,8 @@ void MainDataFlow::prepareTaskPackRoles() {
         const std::vector<std::uint8_t> supportStl =
             export_::writeAsciiTriangleMeshStl("support", supportTris);
         m_pack.setRoleMeshStl(export_::TaskPackRole::Support, supportEnv, supportStl);
+        // 逐根支撑 + 补偿实体闭门：不得靠并集 AABB「自底板升起」放行穿入柱。
+        m_pack.setSupportSolidInterferenceContext(m_compensationSolidMm, m_support2.exportableSupports());
     } else {
         layout::WorldAabbMm supportWorld = partWorld;
         supportWorld.max.z = partWorld.min.z;
@@ -1647,7 +1658,14 @@ std::string MainDataFlow::serializeTrace() const {
         out << ";solver-cantilever-rect-along-x";
     }
     if (m_compensationSolidContact && m_support2.hasPlacedFixtureShapeMm() && !m_support2.loftBodyContact()) {
-        out << ";compensation-solid-contact;not-loft-body-contact;not-real-compensation-mesh-support";
+        out << ";compensation-solid-contact;not-loft-body-contact";
+        if (m_secondPassOk && m_support2.lastGenerateMeshDriven()) {
+            out << ";real-compensation-mesh-support-min;compensation-solid-mesh-driven"
+                   ";not-calibrated;not-compensation-effect"
+                   ";not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready";
+        } else {
+            out << ";not-real-compensation-mesh-support";
+        }
     } else if (m_support2.loftBodyContact() && m_support2.hasPlacedFixtureShapeMm()) {
         out << ";loft-body-contact;not-real-compensation-mesh-support;"
                "contact-loft-outline-not-loft-world-aabb";

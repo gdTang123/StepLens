@@ -34,10 +34,21 @@ struct SupportCheckResult {
     }
 };
 
+// 附着带以上：柱身实体（限顶面附着带之下）与补偿实体做布尔交，交集体积绝对值大于阈则判穿入。
+// 不得只靠有限截面/高度采样点。合法底面附着（顶贴 zmin）短路返回不穿入。
+// 布尔未完成、交集句柄无效、柱身盒/实体构造失败等无法得出可靠体积时，返回穿入（不得放行）。
+// 布尔成功且无体积交（含面接触体积 0）仍为不穿入。供 SupportCheck 与 TaskPack 共用。
+[[nodiscard]] bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
+                                                             const TopoDS_Shape& solid, double footprintZmin);
+
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
-// footprintShape 非空时：支撑顶面 XY 必须落在形体水平底面轮廓内（不得靠世界 AABB 底面矩形过闸）。
+// footprintShape 非空时：贴近全局 zmin 的支撑顶面 XY 须落在近底水平轮廓内（方案 S；不得靠世界 AABB
+// 底面矩形过闸）。compensationMeshDriven=true：额外校核顶面到补偿实体表面贴合；顶面贴合更高悬垂
+// 下表面时不得仅因未贴近全局 zmin 被拒，也不得仅因与世界 AABB 体积交叉误杀空腔柱；须以柱身与实体
+// 的交集体积闭门明显穿入。包络/明显干涉闸不得关闭。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                                const std::vector<SupportDefinition>& supports,
-                                               const TopoDS_Shape* footprintShapeMm = nullptr);
+                                               const TopoDS_Shape* footprintShapeMm = nullptr,
+                                               bool compensationMeshDriven = false);
 
 } // namespace steplens::slm::support
