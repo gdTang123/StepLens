@@ -23,6 +23,11 @@ inline constexpr const char* kRealCompensationMeshSupportMin = "real-compensatio
 inline constexpr const char* kCompensationSolidMeshDriven = "compensation-solid-mesh-driven";
 inline constexpr const char* kNotRealCompensationMeshSupport = "not-real-compensation-mesh-support";
 
+// 方案 R 第一遍正向最小标记（与第二遍区分；失败/回退规则棱柱不得写正向）。
+inline constexpr const char* kRealFirstPassMeshSupportMin = "real-first-pass-mesh-support-min";
+inline constexpr const char* kOpenedPlacedShapeMeshDriven = "opened-placed-shape-mesh-driven";
+inline constexpr const char* kNotRealFirstPassMeshSupport = "not-real-first-pass-mesh-support";
+
 [[nodiscard]] inline layout::WorldAabbMm worldAabbOf(const SupportDefinition& support) {
     return layout::worldAabbFromLocalYaw(support.localBox, support.pose);
 }

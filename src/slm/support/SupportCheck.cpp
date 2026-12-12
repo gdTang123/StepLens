@@ -280,7 +280,7 @@ bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const Top
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                  const std::vector<SupportDefinition>& supports,
-                                 const TopoDS_Shape* footprintShapeMm, bool compensationMeshDriven) {
+                                 const TopoDS_Shape* footprintShapeMm, bool meshDriven) {
     SupportCheckResult result;
     if (deviceId != ProcessWindowRecord::device()) {
         result.status = SupportCheckStatus::WrongDevice;
@@ -297,7 +297,8 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
 
     double footprintZmin = 0.0;
     double footprintZSample = 0.0;
-    bool hasFootprint = false;
+    bool hasSolidFixture = false;
+    bool hasNearBottomContour = false;
     std::vector<TopoDS_Face> footprintFaces;
     if (footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
         Bnd_Box box;
@@ -311,19 +312,27 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         footprintZmin = box.CornerMin().Z();
         const double extentZ = box.CornerMax().Z() - footprintZmin;
         footprintZSample = footprintZmin + std::min(0.2, std::max(0.05, 0.02 * extentZ));
+        hasSolidFixture = true;
         Handle(TopTools_HSequenceOfShape) wires;
         if (!collectSectionWires(*footprintShapeMm, footprintZSample, &wires)) {
-            result.status = SupportCheckStatus::NonPlanarBottom;
-            result.message = "已摆放形体底部无法得到稳定水平接触轮廓（非近平面底面）";
-            return result;
+            // 方案 R/Q 网格驱动：近底非近平面不得在此误停；包络与穿入闸仍用实体。
+            if (!meshDriven) {
+                result.status = SupportCheckStatus::NonPlanarBottom;
+                result.message = "已摆放形体底部无法得到稳定水平接触轮廓（非近平面底面）";
+                return result;
+            }
+        } else {
+            footprintFaces = makeFootprintFaces(wires, footprintZSample);
+            if (footprintFaces.empty()) {
+                if (!meshDriven) {
+                    result.status = SupportCheckStatus::NonPlanarBottom;
+                    result.message = "已摆放形体底部无法构造水平接触面（非近平面底面）";
+                    return result;
+                }
+            } else {
+                hasNearBottomContour = true;
+            }
         }
-        footprintFaces = makeFootprintFaces(wires, footprintZSample);
-        if (footprintFaces.empty()) {
-            result.status = SupportCheckStatus::NonPlanarBottom;
-            result.message = "已摆放形体底部无法构造水平接触面（非近平面底面）";
-            return result;
-        }
-        hasFootprint = true;
     }
 
     std::size_t active = 0;
@@ -351,11 +360,12 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
 
         const bool topNearGlobalZmin = std::abs(world.max.z - footprintZmin) <= kAttachmentBandMm + 1e-6;
-        const bool meshDrivenOverhangTop = compensationMeshDriven && hasFootprint && !topNearGlobalZmin;
+        const bool meshDrivenOverhangTop = meshDriven && hasSolidFixture && !topNearGlobalZmin;
 
         // opened：柱身与实体交集体积须在近底「顶须贴 zmin」短路之前判定；合法底面附着不进入本闸。
         // 空腔与实体穿入的区分依据实体体积关系，不得只靠有限采样点，也不得靠「自底板升起」放行。
-        if (hasFootprint &&
+        // 网格驱动且近底截面失败时仍须走本闸，不得因放开 NonPlanarBottom 而关闭穿入闭门。
+        if (hasSolidFixture &&
             supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑在附着带以上进入已摆放形体内部;second-pass-obvious-interference;"
@@ -371,16 +381,17 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             return result;
         }
 
-        if (hasFootprint) {
+        if (hasSolidFixture) {
             if (topNearGlobalZmin) {
-                // 方案 S：贴近底 zmin 的支撑继续要求近底轮廓足迹。
-                if (!supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
+                // 方案 S：贴近底 zmin 的支撑继续要求近底轮廓足迹（有稳定轮廓时）。
+                if (hasNearBottomContour &&
+                    !supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
                                                       footprintFaces)) {
                     result.status = SupportCheckStatus::FootprintFailed;
                     result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
                     return result;
                 }
-            } else if (!compensationMeshDriven) {
+            } else if (!meshDriven) {
                 // 非网格路径不得把顶面抬到全局 zmin 附着带之外。
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
@@ -388,10 +399,10 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
             }
             // 网格驱动 + 更高悬垂顶面：不因未贴近全局 zmin 被拒；贴合闸在下方。
         }
-        if (compensationMeshDriven && footprintShapeMm != nullptr && !footprintShapeMm->IsNull()) {
+        if (meshDriven && hasSolidFixture) {
             if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {
                 result.status = SupportCheckStatus::FootprintFailed;
-                result.message = "支撑顶面未贴合补偿实体下表面三角面（网格驱动贴合失败）";
+                result.message = "支撑顶面未贴合实体下表面三角面（网格驱动贴合失败）";
                 return result;
             }
         }

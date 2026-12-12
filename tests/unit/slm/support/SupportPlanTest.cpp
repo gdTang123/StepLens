@@ -9,7 +9,9 @@
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Shape.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
@@ -290,20 +292,14 @@ TEST(SlmSupportPlan, CompensationMeshSameAabbDifferentBottomYieldsDifferentSuppo
     ASSERT_GE(padPlan.generateFromCompensationMesh(), 1u);
     EXPECT_TRUE(padPlan.lastGenerateMeshDriven());
 
-    // 旧规则棱柱对 AABB 相近形体不敏感：均为单根。
-    steplens::slm::support::SupportPlan boxRule;
-    boxRule.setFixturePart(partFor(solidBox, "box-rule"));
-    boxRule.setPlacedFixtureShapeMm(solidBox);
-    ASSERT_EQ(boxRule.generateEditableSupports(), 1u);
-    steplens::slm::support::SupportPlan padRule;
-    padRule.setFixturePart(partFor(twoPad, "pads-rule"));
-    padRule.setPlacedFixtureShapeMm(twoPad);
-    // 近底非单连通近平面时规则路径可能拒绝；若成功也仍是单根 40% 棱柱。
-    const std::size_t padRuleCount = padRule.generateEditableSupports();
-    if (padRuleCount > 0) {
-        EXPECT_EQ(padRuleCount, 1u);
-        EXPECT_EQ(boxRule.supportCount(), padRule.supportCount());
-    }
+    // 方案 R 后 generateEditableSupports（有形体）走第一遍网格，不再是与网格无关的 40% 规则棱柱。
+    // 此处仅确认第二遍 generateFromCompensationMesh 口径未被改回规则棱柱；第一遍差异见 FirstPass* 测例。
+    steplens::slm::support::SupportPlan boxFirst;
+    boxFirst.setFixturePart(partFor(solidBox, "box-first"));
+    boxFirst.setPlacedFixtureShapeMm(solidBox);
+    ASSERT_GE(boxFirst.generateEditableSupports(), 1u);
+    EXPECT_TRUE(boxFirst.lastGenerateFirstPassMeshDriven());
+    EXPECT_FALSE(boxFirst.lastGenerateMeshDriven());
 
     const auto& boxSup = boxPlan.exportableSupports();
     const auto& padSup = padPlan.exportableSupports();
@@ -649,6 +645,208 @@ TEST(SlmSupportPlan, CompensationMeshFailureKeepsNegativeMarker) {
     const std::string text(bytes.begin(), bytes.end());
     EXPECT_EQ(text.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
     EXPECT_NE(text.find(steplens::slm::support::kNotRealCompensationMeshSupport), std::string::npos);
+}
+
+// 方案 R：AABB 接近、下表面三角面不同 → 第一遍支撑集合可测不同（不得仅靠近底截面缩放单根棱柱）。
+TEST(SlmSupportPlan, FirstPassMeshSameAabbDifferentBottomYieldsDifferentSupports) {
+    const double tx = 80.0;
+    const double ty = 90.0;
+    const double tz = 15.0;
+    const TopoDS_Shape solidBox = elevatedBoxSolidMm(40.0, 20.0, 10.0, tx, ty, tz);
+    const TopoDS_Shape twoPad = translateShapeMm(twoPadBridgeLocalMm(), tx, ty, tz);
+
+    double bx0 = 0, by0 = 0, bz0 = 0, bx1 = 0, by1 = 0, bz1 = 0;
+    double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
+    aabbOfShape(solidBox, &bx0, &by0, &bz0, &bx1, &by1, &bz1);
+    aabbOfShape(twoPad, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    EXPECT_NEAR(bx0, px0, 1.0e-3);
+    EXPECT_NEAR(by0, py0, 1.0e-3);
+    EXPECT_NEAR(bz0, pz0, 1.0e-3);
+    EXPECT_NEAR(bx1, px1, 1.0e-3);
+    EXPECT_NEAR(by1, py1, 1.0e-3);
+    EXPECT_NEAR(bz1, pz1, 1.0e-3);
+
+    auto partFor = [&](const TopoDS_Shape& shape, const char* id) {
+        double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+        aabbOfShape(shape, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+        steplens::slm::layout::PlacedPart part;
+        part.id = id;
+        part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+        part.pose.translation = {xmin, ymin, zmin};
+        part.pose.yawRadians = 0.0;
+        return part;
+    };
+
+    steplens::slm::support::SupportPlan boxPlan;
+    boxPlan.setFixturePart(partFor(solidBox, "first-box"));
+    boxPlan.setPlacedFixtureShapeMm(solidBox);
+    ASSERT_GE(boxPlan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(boxPlan.lastGenerateFirstPassMeshDriven());
+    EXPECT_FALSE(boxPlan.lastGenerateMeshDriven());
+    EXPECT_FALSE(boxPlan.lastGenerateFirstPassMeshFailed());
+
+    steplens::slm::support::SupportPlan padPlan;
+    padPlan.setFixturePart(partFor(twoPad, "first-pads"));
+    padPlan.setPlacedFixtureShapeMm(twoPad);
+    ASSERT_GE(padPlan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(padPlan.lastGenerateFirstPassMeshDriven());
+    EXPECT_FALSE(padPlan.lastGenerateMeshDriven());
+
+    const auto& boxSup = boxPlan.exportableSupports();
+    const auto& padSup = padPlan.exportableSupports();
+    ASSERT_FALSE(boxSup.empty());
+    ASSERT_FALSE(padSup.empty());
+    bool different = boxSup.size() != padSup.size();
+    if (!different) {
+        const auto bw = steplens::slm::support::worldAabbOf(boxSup.front());
+        const auto pw = steplens::slm::support::worldAabbOf(padSup.front());
+        const double bcx = 0.5 * (bw.min.x + bw.max.x);
+        const double bcy = 0.5 * (bw.min.y + bw.max.y);
+        const double pcx = 0.5 * (pw.min.x + pw.max.x);
+        const double pcy = 0.5 * (pw.min.y + pw.max.y);
+        different = std::abs(bcx - pcx) > 2.0 || std::abs(bcy - pcy) > 2.0 ||
+                    std::abs(bw.sizeX() - pw.sizeX()) > 2.0 || std::abs(bw.sizeY() - pw.sizeY()) > 2.0 ||
+                    std::abs(bw.max.z - pw.max.z) > 1.0;
+    }
+    EXPECT_TRUE(different) << "first-pass mesh supports must differ for same AABB / different underside";
+    EXPECT_GE(padSup.size(), 2u) << "two-pad underside should yield multiple first-pass supports";
+
+    EXPECT_TRUE(boxPlan.check().mayExport()) << boxPlan.check().message;
+    EXPECT_TRUE(padPlan.check().mayExport()) << padPlan.check().message;
+
+    const auto boxBytes = boxPlan.serializeForSave();
+    const std::string boxText(boxBytes.begin(), boxBytes.end());
+    EXPECT_NE(boxText.find(steplens::slm::support::kRealFirstPassMeshSupportMin), std::string::npos);
+    EXPECT_NE(boxText.find(steplens::slm::support::kOpenedPlacedShapeMeshDriven), std::string::npos);
+    EXPECT_NE(boxText.find("not-calibrated"), std::string::npos);
+    EXPECT_NE(boxText.find("not-compensation-effect"), std::string::npos);
+    EXPECT_NE(boxText.find("not-LOCK-ARCH-1-or-3-unconditional-close"), std::string::npos);
+    EXPECT_NE(boxText.find("not-machine-ready"), std::string::npos);
+    EXPECT_EQ(boxText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_EQ(boxText.find(steplens::slm::support::kNotRealFirstPassMeshSupport), std::string::npos);
+}
+
+// 方案 R：高于近底带的朝下悬垂面 → 第一遍支撑顶面落到对应下表面。
+TEST(SlmSupportPlan, FirstPassMeshOverhangTopLandsOnDownwardSurface) {
+    const double tx = 85.0;
+    const double ty = 95.0;
+    const double tz = 16.0;
+    const TopoDS_Shape lowOverhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+    const TopoDS_Shape highOverhang = translateShapeMm(twoPadOverhangLocalMm(8.0, 2.0), tx, ty, tz);
+
+    auto partFor = [&](const TopoDS_Shape& shape, const char* id) {
+        double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+        aabbOfShape(shape, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+        steplens::slm::layout::PlacedPart part;
+        part.id = id;
+        part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+        part.pose.translation = {xmin, ymin, zmin};
+        part.pose.yawRadians = 0.0;
+        return part;
+    };
+
+    steplens::slm::support::SupportPlan lowPlan;
+    lowPlan.setFixturePart(partFor(lowOverhang, "first-overhang-low"));
+    lowPlan.setPlacedFixtureShapeMm(lowOverhang);
+    ASSERT_GE(lowPlan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(lowPlan.lastGenerateFirstPassMeshDriven());
+    EXPECT_FALSE(lowPlan.lastGenerateMeshDriven());
+
+    steplens::slm::support::SupportPlan highPlan;
+    highPlan.setFixturePart(partFor(highOverhang, "first-overhang-high"));
+    highPlan.setPlacedFixtureShapeMm(highOverhang);
+    ASSERT_GE(highPlan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(highPlan.lastGenerateFirstPassMeshDriven());
+
+    auto maxTopZ = [](const std::vector<steplens::slm::support::SupportDefinition>& supports) {
+        double mz = -1.0e9;
+        for (const auto& s : supports) {
+            mz = std::max(mz, steplens::slm::support::worldAabbOf(s).max.z);
+        }
+        return mz;
+    };
+    const double lowTop = maxTopZ(lowPlan.exportableSupports());
+    const double highTop = maxTopZ(highPlan.exportableSupports());
+    EXPECT_NEAR(lowTop, tz + 6.0, 1.0);
+    EXPECT_NEAR(highTop, tz + 8.0, 1.0);
+    EXPECT_GT(std::abs(highTop - lowTop), 1.0);
+    EXPECT_GE(lowPlan.exportableSupports().size(), 3u);
+    EXPECT_GE(highPlan.exportableSupports().size(), 3u);
+    EXPECT_TRUE(lowPlan.check().mayExport()) << lowPlan.check().message;
+    EXPECT_TRUE(highPlan.check().mayExport()) << highPlan.check().message;
+}
+
+// 贴板件（全局 zmin<=0）仍须布置高于底板的悬垂下表面；不得照搬第二遍贴板跳过。
+TEST(SlmSupportPlan, FirstPassMeshKeepsOverhangWhenPartSitsOnPlate) {
+    const double tx = 90.0;
+    const double ty = 100.0;
+    const double tz = 0.0; // 贴板
+    const TopoDS_Shape overhang = translateShapeMm(twoPadOverhangLocalMm(6.0, 4.0), tx, ty, tz);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    EXPECT_NEAR(zmin, 0.0, 1.0e-6);
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "first-plate-overhang";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateEditableSupports(), 1u);
+    EXPECT_TRUE(plan.lastGenerateFirstPassMeshDriven());
+    EXPECT_FALSE(plan.lastGenerateMeshDriven());
+
+    double maxTop = -1.0e9;
+    for (const auto& s : plan.exportableSupports()) {
+        maxTop = std::max(maxTop, steplens::slm::support::worldAabbOf(s).max.z);
+    }
+    EXPECT_NEAR(maxTop, 6.0, 1.0);
+    EXPECT_TRUE(plan.check().mayExport()) << plan.check().message;
+
+    // 方案 Q 第二遍贴板仍提前返回 0，证明本刀未把 Q 改成第一遍口径。
+    steplens::slm::support::SupportPlan qPlan;
+    qPlan.setFixturePart(part);
+    qPlan.setPlacedFixtureShapeMm(overhang);
+    EXPECT_EQ(qPlan.generateFromCompensationMesh(), 0u);
+    EXPECT_FALSE(qPlan.lastGenerateMeshDriven());
+}
+
+TEST(SlmSupportPlan, FirstPassMeshFailureKeepsNegativeMarker) {
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(elevatedBox("first-fail", 20.0, 20.0, 10.0, 40.0, 50.0, 12.0));
+    // 非 Null 空复合体：AABB 无效 → 网格失败；不得静默退回 AABB 路径（Null 形体会走世界 AABB）。
+    TopoDS_Compound empty;
+    BRep_Builder builder;
+    builder.MakeCompound(empty);
+    plan.setPlacedFixtureShapeMm(empty);
+    EXPECT_TRUE(plan.hasPlacedFixtureShapeMm());
+    EXPECT_EQ(plan.generateEditableSupports(), 0u);
+    EXPECT_FALSE(plan.lastGenerateFirstPassMeshDriven());
+    EXPECT_TRUE(plan.lastGenerateFirstPassMeshFailed());
+    EXPECT_FALSE(plan.lastGenerateMeshDriven());
+    EXPECT_FALSE(plan.check().mayExport());
+    const auto bytes = plan.serializeForSave();
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_EQ(text.find(steplens::slm::support::kRealFirstPassMeshSupportMin), std::string::npos);
+    EXPECT_EQ(text.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos);
+    EXPECT_NE(text.find(steplens::slm::support::kNotRealFirstPassMeshSupport), std::string::npos);
+}
+
+TEST(SlmSupportPlan, FirstPassEmptyActiveSetStillBlocksExport) {
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(elevatedBox("first-empty", 40.0, 20.0, 10.0, 80.0, 90.0, 15.0));
+    plan.setPlacedFixtureShapeMm(elevatedBoxSolidMm(40.0, 20.0, 10.0, 80.0, 90.0, 15.0));
+    ASSERT_GE(plan.generateEditableSupports(), 1u);
+    ASSERT_TRUE(plan.lastGenerateFirstPassMeshDriven());
+    for (const auto& s : plan.supports()) {
+        ASSERT_TRUE(plan.suppress(s.id));
+    }
+    EXPECT_TRUE(plan.exportableSupports().empty());
+    EXPECT_EQ(plan.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet);
+    EXPECT_FALSE(plan.check().mayExport());
 }
 
 TEST(SlmSupportPlan, FailedCheckDoesNotWriteAndSaveKeepsOriginalChecksum) {

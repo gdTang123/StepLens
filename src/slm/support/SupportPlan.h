@@ -48,10 +48,15 @@ public:
     // 网格化失败/无下表面三角面等：不得回退规则棱柱，check 拒绝导出。
     [[nodiscard]] bool lastGenerateMeshFailed() const noexcept;
 
-    // 在夹具底面 z>0 时生成至少一组可编辑支撑棱柱（底板 z=0 → 零件底面）。
-    // 有形体：按局部足迹 40% + 零件偏航面接触；无形体：世界 AABB 40% 偏航 0（合成对照）。
-    // 返回生成条数；底面不抬离或底面不可接触时返回 0。
-    // 注意：opened 第二遍不得把近平面拒绝静默当作网格驱动成功；应走 generateFromCompensationMesh。
+    // 方案 R：最近一次 generateFromPlacedShape / generateEditableSupports（有形体）是否由摆放形体
+    // 下表面三角面驱动成功。不得与方案 Q 的 m_meshDriven / 第二遍正向标记混用。
+    [[nodiscard]] bool lastGenerateFirstPassMeshDriven() const noexcept;
+    [[nodiscard]] bool lastGenerateFirstPassMeshFailed() const noexcept;
+
+    // 在夹具底面需要支撑时生成可编辑支撑棱柱。
+    // 有形体：方案 R 由已摆放形体离散下表面三角面驱动（含高于近底带的悬垂）；网格失败时可回退
+    // 规则棱柱但不得写第一遍正向标记。无形体：世界 AABB 40% 偏航 0（合成对照）。
+    // 注意：opened 第二遍不得走本入口冒充网格驱动；应走 generateFromCompensationMesh。
     [[nodiscard]] std::size_t generateEditableSupports();
 
     // 方案 Q：对已摆放补偿实体离散三角化，按下表面朝下三角面聚类布置可编辑棱柱。
@@ -87,6 +92,11 @@ public:
 private:
     [[nodiscard]] std::size_t generateFromWorldAabb();
     [[nodiscard]] std::size_t generateFromPlacedShape();
+    // 由朝下三角面簇布置棱柱。allowPlateLevelPart：贴板（zmin<=0）时仍收集高于底板的悬垂。
+    // 成功返回条数；失败返回 0（由调用方决定是否回退规则棱柱 / 置失败标志）。
+    [[nodiscard]] std::size_t appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed);
+
+    [[nodiscard]] std::size_t appendRulePrismFromFixtureLocalBox(double heightZ);
 
     std::optional<layout::PlacedPart> m_part;
     TopoDS_Shape m_placedShapeMm;
@@ -94,6 +104,9 @@ private:
     bool m_rejectedNonPlanarBottom = false;
     bool m_meshDriven = false;
     bool m_meshGenerateFailed = false;
+    bool m_firstPassMeshDriven = false;
+    bool m_firstPassMeshFailed = false;
+    bool m_firstPassMeshAttempted = false;
     std::vector<SupportDefinition> m_supports;
     std::size_t m_nextId = 1;
 };
