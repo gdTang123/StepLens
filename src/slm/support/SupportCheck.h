@@ -43,12 +43,12 @@ struct SupportCheckResult {
 
 // 对未抑制支撑做成形缸包络与零件干涉校核。不含全自动重生成。
 // footprintShape 非空时：贴近全局 zmin 的支撑顶面 XY 须落在近底水平轮廓内（方案 S；不得靠世界 AABB
-// 底面矩形过闸）。compensationMeshDriven=true：额外校核顶面到补偿实体表面贴合；顶面贴合更高悬垂
-// 下表面时不得仅因未贴近全局 zmin 被拒，也不得仅因与世界 AABB 体积交叉误杀空腔柱；须以柱身与实体
-// 的交集体积闭门明显穿入。包络/明显干涉闸不得关闭。
+// 底面矩形过闸）。meshDriven=true（方案 Q 补偿网格或方案 R 第一遍摆放形体网格）：额外校核顶面到
+// 实体表面贴合；顶面贴合更高悬垂下表面时不得仅因未贴近全局 zmin 被拒，也不得仅因与世界 AABB
+// 体积交叉误杀空腔柱；须以柱身与实体的交集体积闭门明显穿入。近底截面无法构造轮廓时，meshDriven
+// 不得再因此返回 NonPlanarBottom 误停；包络/明显干涉闸不得关闭。
 [[nodiscard]] SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                                const std::vector<SupportDefinition>& supports,
                                                const TopoDS_Shape* footprintShapeMm = nullptr,
-                                               bool compensationMeshDriven = false);
-
+                                               bool meshDriven = false);
 } // namespace steplens::slm::support

@@ -222,6 +222,9 @@ void SupportPlan::clear() {
     m_rejectedNonPlanarBottom = false;
     m_meshDriven = false;
     m_meshGenerateFailed = false;
+    m_firstPassMeshDriven = false;
+    m_firstPassMeshFailed = false;
+    m_firstPassMeshAttempted = false;
     m_supports.clear();
     m_nextId = 1;
 }
@@ -246,6 +249,9 @@ void SupportPlan::clearPlacedFixtureShapeMm() {
     m_rejectedNonPlanarBottom = false;
     m_meshDriven = false;
     m_meshGenerateFailed = false;
+    m_firstPassMeshDriven = false;
+    m_firstPassMeshFailed = false;
+    m_firstPassMeshAttempted = false;
 }
 
 bool SupportPlan::hasPlacedFixtureShapeMm() const noexcept {
@@ -272,9 +278,20 @@ bool SupportPlan::lastGenerateMeshFailed() const noexcept {
     return m_meshGenerateFailed;
 }
 
+bool SupportPlan::lastGenerateFirstPassMeshDriven() const noexcept {
+    return m_firstPassMeshDriven;
+}
+
+bool SupportPlan::lastGenerateFirstPassMeshFailed() const noexcept {
+    return m_firstPassMeshFailed;
+}
+
 std::size_t SupportPlan::generateFromWorldAabb() {
     m_meshDriven = false;
     m_meshGenerateFailed = false;
+    m_firstPassMeshDriven = false;
+    m_firstPassMeshFailed = false;
+    m_firstPassMeshAttempted = false;
     const layout::WorldAabbMm partWorld = layout::worldAabbFromLocalYaw(m_part->localBox, m_part->pose);
     if (!(partWorld.min.z > 0.0)) {
         return 0;
@@ -296,33 +313,10 @@ std::size_t SupportPlan::generateFromWorldAabb() {
     return 1;
 }
 
-std::size_t SupportPlan::generateFromPlacedShape() {
-    m_rejectedNonPlanarBottom = false;
-    m_meshDriven = false;
-    m_meshGenerateFailed = false;
-    Bnd_Box box;
-    BRepBndLib::Add(m_placedShapeMm, box);
-    box.SetGap(0.0);
-    if (box.IsVoid()) {
-        m_rejectedNonPlanarBottom = true;
-        return 0;
-    }
-    const double zmin = box.CornerMin().Z();
-    if (!(zmin > 0.0)) {
-        return 0;
-    }
-    const double extentZ = box.CornerMax().Z() - zmin;
-    const double zSample = zmin + std::min(0.2, std::max(0.05, 0.02 * extentZ));
-    if (!shapeHasNearPlanarBottomContour(m_placedShapeMm, zSample)) {
-        m_rejectedNonPlanarBottom = true;
-        return 0;
-    }
-
-    // 规则棱柱：局部足迹 40%（相对夹具 localBox；opened 第二遍由 workflow 传入近底缩盒，
-    // 包络/干涉另用完整实体盒，解耦方案 S 与包络闸）。
+std::size_t SupportPlan::appendRulePrismFromFixtureLocalBox(double heightZ) {
     const double sectionX = std::max(1.0, 0.4 * m_part->localBox.sizeX());
     const double sectionY = std::max(1.0, 0.4 * m_part->localBox.sizeY());
-    const double height = zmin;
+    const double height = heightZ;
 
     const layout::Vec3Mm localCenter = {
         0.5 * (m_part->localBox.min.x + m_part->localBox.max.x),
@@ -331,7 +325,6 @@ std::size_t SupportPlan::generateFromPlacedShape() {
     };
     const layout::Vec3Mm worldCenter = layout::transformLocalPointYaw(localCenter, m_part->pose);
 
-    // 支撑局部盒原点在角点；偏航跟随零件，使顶面中心落在零件底面中心下方。
     layout::RigidPoseMm supportPose;
     supportPose.yawRadians = m_part->pose.yawRadians;
     const double c = std::cos(supportPose.yawRadians);
@@ -351,12 +344,14 @@ std::size_t SupportPlan::generateFromPlacedShape() {
     return 1;
 }
 
-std::size_t SupportPlan::generateFromCompensationMesh() {
-    m_rejectedNonPlanarBottom = false;
-    m_meshDriven = false;
-    m_meshGenerateFailed = false;
+std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed) {
+    if (meshFailed != nullptr) {
+        *meshFailed = false;
+    }
     if (!m_part.has_value() || !hasPlacedFixtureShapeMm()) {
-        m_meshGenerateFailed = true;
+        if (meshFailed != nullptr) {
+            *meshFailed = true;
+        }
         return 0;
     }
 
@@ -364,23 +359,26 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
     BRepBndLib::Add(m_placedShapeMm, box);
     box.SetGap(0.0);
     if (box.IsVoid()) {
-        m_meshGenerateFailed = true;
+        if (meshFailed != nullptr) {
+            *meshFailed = true;
+        }
         return 0;
     }
     const double zmin = box.CornerMin().Z();
-    if (!(zmin > 0.0)) {
-        // 底面贴板：无需支撑；不算网格失败，也不得写正向网格驱动标记。
+    if (!allowPlateLevelPart && !(zmin > 0.0)) {
+        // 方案 Q：底面贴板提前返回；不算网格失败，也不得写正向网格驱动标记。
         return 0;
     }
 
     std::vector<DownTriangle> down;
     if (!collectDownwardTriangles(m_placedShapeMm, &down)) {
-        m_meshGenerateFailed = true;
+        if (meshFailed != nullptr) {
+            *meshFailed = true;
+        }
         return 0;
     }
     // 纳入全部朝下三角面（含高于近底带的悬垂下表面），不得只取近底带。
 
-    // 转到夹具局部 XY 再聚类，使偏航形体足迹与支撑偏航一致（避免世界 AABB 棱柱穿出轮廓）。
     const double yaw = m_part->pose.yawRadians;
     const double cYaw = std::cos(yaw);
     const double sYaw = std::sin(yaw);
@@ -408,16 +406,16 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         localTris.push_back(local);
     }
 
-    // 小膨胀连通共边三角面；垫块间隙不得粘连；高度分层避免桥底与垫块并簇。
     const double joinMm = 1.0;
     const double joinZMm = 1.0;
     const std::vector<DownCluster> clusters = clusterDownwardTriangles(localTris, joinMm, joinZMm);
     if (clusters.empty()) {
-        m_meshGenerateFailed = true;
+        if (meshFailed != nullptr) {
+            *meshFailed = true;
+        }
         return 0;
     }
 
-    // 过滤噪声小簇；保留可测的下表面区域。
     double maxArea = 0.0;
     for (const DownCluster& c : clusters) {
         maxArea = std::max(maxArea, c.area);
@@ -430,10 +428,8 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         }
         const double spanX = std::max(1.0e-6, c.maxX - c.minX);
         const double spanY = std::max(1.0e-6, c.maxY - c.minY);
-        // 足迹来自局部系三角面簇外包，而非与网格无关的固定 40% 规则；内缩以落入真实轮廓。
         double sectionX = std::max(1.0, 0.40 * spanX);
         double sectionY = std::max(1.0, 0.40 * spanY);
-        // 近圆/近方轮廓：用较短边约束正方形，避免对角穿出圆柱等足迹。
         const double shortSpan = std::min(spanX, spanY);
         if (std::abs(spanX - spanY) <= 0.25 * std::max(spanX, spanY)) {
             const double side = std::max(1.0, 0.35 * shortSpan);
@@ -443,7 +439,6 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         sectionX = std::min(sectionX, std::max(1.0, 0.55 * m_part->localBox.sizeX()));
         sectionY = std::min(sectionY, std::max(1.0, 0.55 * m_part->localBox.sizeY()));
 
-        // 将截面钳进夹具局部盒，避免变形偏移后顶角略越 AABB（圆柱测例 1e-3 公差）。
         const double inset = 0.05;
         const double loX = m_part->localBox.min.x + inset;
         const double hiX = m_part->localBox.max.x - inset;
@@ -461,7 +456,6 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         sectionX = 2.0 * halfX;
         sectionY = 2.0 * halfY;
 
-        // 顶面落到对应下表面三角面（簇顶点最低 Z），不得一律固定为底 zmin。
         const double height = c.minZ;
 
         const layout::Vec3Mm localCenter = {cx, cy, m_part->localBox.min.z};
@@ -484,7 +478,77 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
         ++added;
     }
     if (added == 0) {
+        if (meshFailed != nullptr) {
+            // 贴板且仅无高于底板的朝下簇：不算网格失败（空结果不得写成已按悬垂布置）。
+            *meshFailed = !allowPlateLevelPart || zmin > 0.0;
+        }
+        return 0;
+    }
+    return added;
+}
+
+std::size_t SupportPlan::generateFromPlacedShape() {
+    m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
+    m_firstPassMeshDriven = false;
+    m_firstPassMeshFailed = false;
+    m_firstPassMeshAttempted = true;
+
+    Bnd_Box box;
+    BRepBndLib::Add(m_placedShapeMm, box);
+    box.SetGap(0.0);
+    if (box.IsVoid()) {
+        m_firstPassMeshFailed = true;
+        return 0;
+    }
+    const double zmin = box.CornerMin().Z();
+
+    // 方案 R：不得仅因 zmin<=0 丢掉高于底板的悬垂；不得照搬方案 Q 贴板提前返回。
+    bool meshFailed = false;
+    const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/true, &meshFailed);
+    if (added > 0) {
+        m_firstPassMeshDriven = true;
+        m_firstPassMeshFailed = false;
+        return added;
+    }
+
+    // 网格失败或无可支撑朝下簇：不得写第一遍正向标记。
+    // 近底抬离且近平面时允许回退单根规则棱柱（诚实否定标记）；近底非近平面不得静默规则棱柱冒充网格。
+    if (meshFailed && zmin > 0.0) {
+        const double extentZ = box.CornerMax().Z() - zmin;
+        const double zSample = zmin + std::min(0.2, std::max(0.05, 0.02 * extentZ));
+        if (shapeHasNearPlanarBottomContour(m_placedShapeMm, zSample)) {
+            m_firstPassMeshFailed = false;
+            return appendRulePrismFromFixtureLocalBox(zmin);
+        }
+        m_firstPassMeshFailed = true;
+        return 0;
+    }
+    if (meshFailed) {
+        m_firstPassMeshFailed = true;
+    }
+    // 贴板且无悬垂簇：空结果 → EmptyActiveSet；不得写成已按悬垂网格布置。
+    return 0;
+}
+
+std::size_t SupportPlan::generateFromCompensationMesh() {
+    m_rejectedNonPlanarBottom = false;
+    m_meshDriven = false;
+    m_meshGenerateFailed = false;
+    m_firstPassMeshDriven = false;
+    m_firstPassMeshFailed = false;
+    m_firstPassMeshAttempted = false;
+    if (!m_part.has_value() || !hasPlacedFixtureShapeMm()) {
         m_meshGenerateFailed = true;
+        return 0;
+    }
+
+    bool meshFailed = false;
+    // 方案 Q：贴板仍提前跳过（allowPlateLevelPart=false），本刀不改第二遍口径。
+    const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/false, &meshFailed);
+    if (added == 0) {
+        m_meshGenerateFailed = meshFailed;
         return 0;
     }
     m_meshDriven = true;
@@ -609,6 +673,13 @@ SupportCheckResult SupportPlan::check() const {
                          "not-real-compensation-mesh-support";
         return result;
     }
+    if (m_firstPassMeshFailed) {
+        SupportCheckResult result;
+        result.status = SupportCheckStatus::FootprintFailed;
+        result.message = "已摆放形体网格化失败或无可用朝下三角面，拒绝写成第一遍网格驱动;"
+                         "not-real-first-pass-mesh-support";
+        return result;
+    }
     if (m_rejectedNonPlanarBottom) {
         SupportCheckResult result;
         result.status = SupportCheckStatus::NonPlanarBottom;
@@ -616,7 +687,8 @@ SupportCheckResult SupportPlan::check() const {
         return result;
     }
     const TopoDS_Shape* fp = hasPlacedFixtureShapeMm() ? &m_placedShapeMm : nullptr;
-    return checkSupports(deviceId(), *m_part, m_supports, fp, m_meshDriven);
+    // 第一遍摆放形体网格与第二遍补偿网格共用悬垂顶面/贴合校核口径。
+    return checkSupports(deviceId(), *m_part, m_supports, fp, m_meshDriven || m_firstPassMeshDriven);
 }
 
 std::vector<std::uint8_t> SupportPlan::serializeForSave() const {
@@ -631,13 +703,22 @@ std::vector<std::uint8_t> SupportPlan::serializeForSave() const {
         out << "contact=synthetic-world-aabb-prism\n";
     }
     if (m_meshDriven) {
+        // 方案 Q：m_meshDriven 只表示第二遍补偿网格；不得被第一遍复用写出本标记。
         out << kRealCompensationMeshSupportMin << ";" << kCompensationSolidMeshDriven
+            << ";not-calibrated;not-compensation-effect;"
+               "not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready\n";
+    } else if (m_firstPassMeshDriven) {
+        out << kRealFirstPassMeshSupportMin << ";" << kOpenedPlacedShapeMeshDriven
             << ";not-calibrated;not-compensation-effect;"
                "not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready\n";
     } else if (m_loftBodyContact) {
         out << "loft-body-contact;" << kNotRealCompensationMeshSupport
             << ";contact-loft-outline-not-loft-world-aabb\n";
-    } else if (m_meshGenerateFailed || hasPlacedFixtureShapeMm()) {
+    } else if (m_meshGenerateFailed) {
+        out << kNotRealCompensationMeshSupport << "\n";
+    } else if (m_firstPassMeshAttempted || m_firstPassMeshFailed) {
+        out << kNotRealFirstPassMeshSupport << "\n";
+    } else if (hasPlacedFixtureShapeMm()) {
         out << kNotRealCompensationMeshSupport << "\n";
     }
     if (m_part.has_value()) {

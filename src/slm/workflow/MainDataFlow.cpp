@@ -1420,6 +1420,13 @@ bool MainDataFlow::runMainPath() {
         note << support1.message;
         if (m_openedSource) {
             note << "; placed-shape-face-contact;not-world-aabb-bottom-rectangle";
+            if (support1.mayExport() && m_support1.lastGenerateFirstPassMeshDriven()) {
+                note << "; real-first-pass-mesh-support-min;opened-placed-shape-mesh-driven"
+                        ";not-calibrated;not-compensation-effect"
+                        ";not-LOCK-ARCH-1-or-3-unconditional-close;not-machine-ready";
+            } else {
+                note << "; not-real-first-pass-mesh-support";
+            }
         } else {
             note << "; synthetic-world-aabb-prism";
         }

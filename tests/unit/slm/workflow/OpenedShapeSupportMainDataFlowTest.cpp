@@ -191,6 +191,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, YawZeroBoxFaceContactElevatedAndKeepsOri
 
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("placed-shape-face-contact"), std::string::npos);
+    EXPECT_NE(trace.find("real-first-pass-mesh-support-min"), std::string::npos);
+    EXPECT_NE(trace.find("opened-placed-shape-mesh-driven"), std::string::npos);
+    EXPECT_EQ(trace.find("not-real-first-pass-mesh-support"), std::string::npos);
     EXPECT_NE(trace.find("surface-inverse-solid"), std::string::npos);
     EXPECT_NE(trace.find("not-loft-prism-fallback"), std::string::npos);
     EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos);
