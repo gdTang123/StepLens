@@ -73,6 +73,8 @@ private:
     // 不得塞进每 tick refreshUi / refreshOpenedDocumentAabbBinding 无条件重入；不挂仅 showSlmWorkbenchPanel。
     void scheduleOpenedMainPathOnceIfReady();
     void tryRunOpenedMainPathOnce();
+    // 方案 V：把该次 opened 保存的任务包目录交给内部切片预览显示（读文件，不重切）。
+    void applyOpenedSlicePreviewToPanelIfReady();
 
     struct WindowLifetimeTrace {
         const char* event;
@@ -113,6 +115,8 @@ private:
     bool m_closeWhileBusyArmed = false;
     // 方案 M：每个打开会话至多调度一次主路径（默认空 mid 目录走方案 L）。
     bool m_openedMainPathAttempted = false;
+    // 方案 V：该次 opened 成功并已保存任务包时保留目录，供面板读 slice-preview-opened-brep.txt。
+    std::filesystem::path m_lastOpenedSlicePreviewTaskPackDirectory;
     // 后声明的成员先析构：自定义析构体结束后立刻记下成员拆除开始。
     WindowLifetimeTrace m_traceMembersBegin{"mainwindow-members-begin"};
 };
