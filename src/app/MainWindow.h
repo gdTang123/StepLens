@@ -73,7 +73,7 @@ private:
     // 不得塞进每 tick refreshUi / refreshOpenedDocumentAabbBinding 无条件重入；不挂仅 showSlmWorkbenchPanel。
     void scheduleOpenedMainPathOnceIfReady();
     void tryRunOpenedMainPathOnce();
-    // 方案 V/W：把该次 opened 保存的任务包目录交给内部切片与三角色只读预览（读文件，不重切）。
+    // 方案 V/W/X：把该次 opened 保存的任务包目录交给内部切片、三角色只读预览与成形缸俯视（读文件，不重切）。
     void applyOpenedSlicePreviewToPanelIfReady();
 
     struct WindowLifetimeTrace {

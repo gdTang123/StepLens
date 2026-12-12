@@ -1,5 +1,6 @@
 #include "slm/ui/ProcessOverlayChannel.h"
 #include "slm/ui/SlmWorkbenchPanel.h"
+#include "slm/ui/TaskPackPlateLayoutPanel.h"
 #include "slm/ui/TaskPackRolePreviewPanel.h"
 
 #include <QApplication>
@@ -53,6 +54,11 @@ TEST(SlmWorkbenchPanel, ConstructsFrameworkUiWithoutWritingOriginal) {
     EXPECT_TRUE(steplens::slm::ui::SlmWorkbenchPanel::frameworkTitle().contains(QStringLiteral("切片")));
     EXPECT_NE(panel.taskPackRolePreviewPanel(), nullptr);
     EXPECT_NE(panel.findChild<QLabel*>(QStringLiteral("taskPackRolePreviewBanner")), nullptr);
+    EXPECT_NE(panel.taskPackPlateLayoutPanel(), nullptr);
+    EXPECT_NE(panel.findChild<QLabel*>(QStringLiteral("taskPackPlateLayoutBanner")), nullptr);
+    EXPECT_TRUE(panel.findChild<QLabel*>(QStringLiteral("taskPackPlateLayoutBanner"))
+                    ->text()
+                    .contains(QStringLiteral("排版位置")));
 
     panel.shutdownSessionUi();
     EXPECT_FALSE(channel.envelopeReferenceVisible());
