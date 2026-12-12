@@ -49,7 +49,7 @@ TEST(SlmWorkbenchPanel, ConstructsFrameworkUiWithoutWritingOriginal) {
     ASSERT_NE(envelopeLabel, nullptr);
     EXPECT_TRUE(envelopeLabel->text().contains(QStringLiteral("425")));
     EXPECT_TRUE(envelopeLabel->text().contains(QStringLiteral("420")));
-    EXPECT_TRUE(steplens::slm::ui::SlmWorkbenchPanel::frameworkTitle().contains(QStringLiteral("框架")));
+    EXPECT_TRUE(steplens::slm::ui::SlmWorkbenchPanel::frameworkTitle().contains(QStringLiteral("切片预览")));
 
     panel.shutdownSessionUi();
     EXPECT_FALSE(channel.envelopeReferenceVisible());

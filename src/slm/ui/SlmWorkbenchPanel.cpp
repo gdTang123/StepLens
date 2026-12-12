@@ -1,6 +1,7 @@
 #include "slm/ui/SlmWorkbenchPanel.h"
 
 #include "slm/ui/ProcessOverlayChannel.h"
+#include "slm/ui/SlicePreviewSectionPanel.h"
 
 #include <QCheckBox>
 #include <QLabel>
@@ -9,7 +10,7 @@
 namespace steplens::slm::ui {
 
 QString SlmWorkbenchPanel::frameworkTitle() {
-    return QStringLiteral("SLM 参考显示（框架）— 非排版/非上机");
+    return QStringLiteral("SLM 参考与内部切片预览 — 非上机");
 }
 
 SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* parent)
@@ -21,10 +22,11 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
     m_banner->setWordWrap(true);
     layout->addWidget(m_banner);
 
-    auto* note = new QLabel(
-        QStringLiteral("本面板仅为工作台参考框架：显示已锁定成形缸公开尺寸与保守高度规则。"
-                       "不含排版、自动支撑、切片或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
-        this);
+    auto* note =
+        new QLabel(QStringLiteral("本面板含成形缸参考与 opened 内部切片预览的最小截面显示。"
+                                  "切片预览是内部预览，不是上机层片。"
+                                  "不含排版、自动支撑编辑或可上机导出。关闭本面板不会改写磁盘上的客户原件。"),
+                   this);
     note->setObjectName(QStringLiteral("slmWorkbenchNote"));
     note->setWordWrap(true);
     layout->addWidget(note);
@@ -38,7 +40,9 @@ SlmWorkbenchPanel::SlmWorkbenchPanel(ProcessOverlayChannel* channel, QWidget* pa
     m_envelopeToggle->setObjectName(QStringLiteral("slmEnvelopeReferenceToggle"));
     connect(m_envelopeToggle, &QCheckBox::toggled, this, &SlmWorkbenchPanel::setEnvelopeReferenceChecked);
     layout->addWidget(m_envelopeToggle);
-    layout->addStretch(1);
+
+    m_slicePreviewPanel = new SlicePreviewSectionPanel(this);
+    layout->addWidget(m_slicePreviewPanel, 1);
 
     rebuildEnvelopeLabels();
     if (m_channel != nullptr) {
@@ -52,6 +56,25 @@ SlmWorkbenchPanel::~SlmWorkbenchPanel() {
 
 ProcessOverlayChannel* SlmWorkbenchPanel::channel() const noexcept {
     return m_channel;
+}
+
+SlicePreviewSectionPanel* SlmWorkbenchPanel::slicePreviewSectionPanel() const noexcept {
+    return m_slicePreviewPanel;
+}
+
+void SlmWorkbenchPanel::setOpenedSlicePreviewTaskPackDirectory(
+    const std::filesystem::path& taskPackDirectory) {
+    if (m_slicePreviewPanel == nullptr) {
+        return;
+    }
+    m_slicePreviewPanel->setTaskPackDirectory(taskPackDirectory);
+}
+
+void SlmWorkbenchPanel::clearOpenedSlicePreview() {
+    if (m_slicePreviewPanel == nullptr) {
+        return;
+    }
+    m_slicePreviewPanel->clearPreview();
 }
 
 void SlmWorkbenchPanel::setEnvelopeReferenceChecked(bool checked) {
