@@ -59,8 +59,9 @@ public:
     // 注意：opened 第二遍不得走本入口冒充网格驱动；应走 generateFromCompensationMesh。
     [[nodiscard]] std::size_t generateEditableSupports();
 
-    // 方案 Q：对已摆放补偿实体离散三角化，按下表面朝下三角面聚类布置可编辑棱柱。
-    // 成功置 meshDriven；失败返回 0 且不回退单根 40% 规则棱柱。
+    // 方案 Q / T：对已摆放补偿实体离散三角化，按下表面朝下三角面聚类布置可编辑棱柱。
+    // 方案 T：贴板时仍布置高于底板的悬垂（簇 minZ<=0 仍跳过）。成功置 meshDriven；
+    // 失败返回 0 且不回退单根 40% 规则棱柱。
     [[nodiscard]] std::size_t generateFromCompensationMesh();
 
     [[nodiscard]] std::size_t supportCount() const noexcept;

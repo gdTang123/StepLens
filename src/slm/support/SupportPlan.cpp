@@ -545,8 +545,9 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
     }
 
     bool meshFailed = false;
-    // 方案 Q：贴板仍提前跳过（allowPlateLevelPart=false），本刀不改第二遍口径。
-    const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/false, &meshFailed);
+    // 方案 T：贴板（补偿实体世界底面 zmin<=0）时仍收集高于底板的悬垂朝下簇；
+    // 不得照搬方案 Q 的 allowPlateLevelPart=false 提前返回。底板簇 minZ<=0 仍跳过。
+    const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/true, &meshFailed);
     if (added == 0) {
         m_meshGenerateFailed = meshFailed;
         return 0;
