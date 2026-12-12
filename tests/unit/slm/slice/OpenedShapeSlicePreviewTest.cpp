@@ -224,3 +224,91 @@ TEST(SlmOpenedShapeSlicePreview, SyntheticPrismPathStillUsesAabbRectangle) {
     EXPECT_EQ(layer->contours.front().points.size(), 5u);
     EXPECT_TRUE(preview.check().mayExport());
 }
+
+// 方案 U：补偿 Solid 底面高于 0、支撑从更低高度起时，下伸层含支撑真实棱柱截面；角色分开。
+TEST(SlmOpenedShapeSlicePreview, SupportBelowSolidKeepsSeparateRoleAndYawPrism) {
+    steplens::slm::layout::RigidPoseMm partPose;
+    partPose.translation = {40.0, 40.0, 5.0};
+    partPose.yawRadians = 0.0;
+
+    steplens::slm::slice::SupportPrismMm support;
+    support.localBox = steplens::slm::layout::makeBoxFromOrigin(6.0, 4.0, 6.0);
+    support.pose.translation = {42.0, 42.0, 0.0};
+    support.pose.yawRadians = 0.25 * 3.14159265358979323846; // π/4
+
+    steplens::slm::slice::SlicePreview preview;
+    preview.setPlacedShapeMm(placeBox(10.0, 20.0, 30.0, partPose));
+    preview.markSlicingCompensationSolid(true);
+    preview.setSupportPrisms({support});
+    preview.rebuildLayers();
+
+    ASSERT_GE(preview.layerCount(), 1u);
+    // 层下界应落到支撑世界底面，而非写死 0 或仅用实体底 5。
+    EXPECT_NEAR(preview.layers().front().zBottomMm, 0.0, 1e-9);
+
+    bool foundSupportBelowSolid = false;
+    bool foundPartAboveSolid = false;
+    for (const auto& layer : preview.layers()) {
+        if (layer.zMidMm > 0.0 + 1e-9 && layer.zMidMm < 5.0 - 1e-9) {
+            std::size_t supportCount = 0;
+            std::size_t partCount = 0;
+            for (const auto& c : layer.contours) {
+                if (c.role == steplens::slm::slice::SliceContourRole::Support) {
+                    ++supportCount;
+                    EXPECT_TRUE(contourMatchesRectCorners(c, support.localBox, support.pose, 1e-3));
+                    const auto worldAabb =
+                        steplens::slm::layout::worldAabbFromLocalYaw(support.localBox, support.pose);
+                    EXPECT_FALSE(contoursSameCorners(c, aabbRectangle(worldAabb), 1e-3));
+                } else if (c.role == steplens::slm::slice::SliceContourRole::Part) {
+                    ++partCount;
+                }
+            }
+            EXPECT_EQ(supportCount, 1u);
+            EXPECT_EQ(partCount, 0u);
+            foundSupportBelowSolid = true;
+        }
+        if (layer.zMidMm > 5.0 + 1e-9 && layer.zMidMm < 5.0 + 1.0) {
+            std::size_t supportCount = 0;
+            std::size_t partCount = 0;
+            for (const auto& c : layer.contours) {
+                if (c.role == steplens::slm::slice::SliceContourRole::Support) {
+                    ++supportCount;
+                } else if (c.role == steplens::slm::slice::SliceContourRole::Part) {
+                    ++partCount;
+                }
+            }
+            EXPECT_GE(partCount, 1u);
+            EXPECT_EQ(supportCount, 1u); // 支撑顶到 z=6，仍与实体重叠一段
+            foundPartAboveSolid = true;
+        }
+    }
+    EXPECT_TRUE(foundSupportBelowSolid);
+    EXPECT_TRUE(foundPartAboveSolid);
+    EXPECT_TRUE(preview.check().mayExport());
+
+    const auto record = preview.serializePreviewRecord();
+    const std::string text(record.begin(), record.end());
+    EXPECT_NE(text.find("slice-compensation-solid"), std::string::npos);
+    EXPECT_NE(text.find("role=support"), std::string::npos);
+    EXPECT_NE(text.find("role=part"), std::string::npos);
+    EXPECT_NE(text.find("not-machine-ready-slice"), std::string::npos);
+}
+
+TEST(SlmOpenedShapeSlicePreview, NoSupportPrismsMeansNoSupportContours) {
+    steplens::slm::layout::RigidPoseMm pose;
+    pose.translation = {20.0, 20.0, 5.0};
+    steplens::slm::slice::SlicePreview preview;
+    preview.setPlacedShapeMm(placeBox(10.0, 20.0, 12.0, pose));
+    preview.markSlicingCompensationSolid(true);
+    preview.rebuildLayers();
+    ASSERT_GE(preview.layerCount(), 1u);
+    for (const auto& layer : preview.layers()) {
+        for (const auto& c : layer.contours) {
+            EXPECT_EQ(c.role, steplens::slm::slice::SliceContourRole::Part);
+        }
+    }
+    const auto record = preview.serializePreviewRecord();
+    const std::string text(record.begin(), record.end());
+    EXPECT_NE(text.find("support_prisms=0"), std::string::npos);
+    EXPECT_EQ(text.find("role=support"), std::string::npos);
+}

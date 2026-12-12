@@ -124,6 +124,7 @@ SliceContour discretizeWire(const TopoDS_Wire& wire) {
 
 void SlicePreview::clear() {
     m_solids.clear();
+    m_supportPrisms.clear();
     m_placedShapeMm.Nullify();
     m_layers.clear();
     m_forceBrokenLayer = -1;
@@ -132,6 +133,7 @@ void SlicePreview::clear() {
 
 void SlicePreview::addSolidPrism(layout::WorldAabbMm worldBox) {
     m_placedShapeMm.Nullify();
+    m_supportPrisms.clear();
     m_slicingCompensationSolid = false;
     m_solids.push_back(SolidPrismMm{std::move(worldBox)});
     m_layers.clear();
@@ -139,6 +141,7 @@ void SlicePreview::addSolidPrism(layout::WorldAabbMm worldBox) {
 
 void SlicePreview::setPlacedShapeMm(TopoDS_Shape shapeMm) {
     m_solids.clear();
+    m_supportPrisms.clear();
     m_placedShapeMm = std::move(shapeMm);
     m_slicingCompensationSolid = false;
     m_layers.clear();
@@ -146,6 +149,7 @@ void SlicePreview::setPlacedShapeMm(TopoDS_Shape shapeMm) {
 
 void SlicePreview::clearPlacedShapeMm() {
     m_placedShapeMm.Nullify();
+    m_supportPrisms.clear();
     m_slicingCompensationSolid = false;
     m_layers.clear();
 }
@@ -160,6 +164,21 @@ void SlicePreview::markSlicingCompensationSolid(bool enabled) {
 
 bool SlicePreview::slicingCompensationSolid() const noexcept {
     return m_slicingCompensationSolid;
+}
+
+void SlicePreview::setSupportPrisms(std::vector<SupportPrismMm> prisms) {
+    m_solids.clear();
+    m_supportPrisms = std::move(prisms);
+    m_layers.clear();
+}
+
+void SlicePreview::clearSupportPrisms() {
+    m_supportPrisms.clear();
+    m_layers.clear();
+}
+
+const std::vector<SupportPrismMm>& SlicePreview::supportPrisms() const noexcept {
+    return m_supportPrisms;
 }
 
 void SlicePreview::setForceBrokenContourOnLayer(int layerIndex) {
@@ -191,9 +210,23 @@ const SliceLayer* SlicePreview::layerAt(std::size_t index) const noexcept {
     return &m_layers[index];
 }
 
+layout::WorldAabbMm SlicePreview::placedShapeAabb() const {
+    return aabbFromShape(m_placedShapeMm);
+}
+
 layout::WorldAabbMm SlicePreview::overallAabb() const {
     if (hasPlacedShapeMm()) {
-        return aabbFromShape(m_placedShapeMm);
+        layout::WorldAabbMm out = placedShapeAabb();
+        for (const SupportPrismMm& prism : m_supportPrisms) {
+            const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(prism.localBox, prism.pose);
+            out.min.x = std::min(out.min.x, world.min.x);
+            out.min.y = std::min(out.min.y, world.min.y);
+            out.min.z = std::min(out.min.z, world.min.z);
+            out.max.x = std::max(out.max.x, world.max.x);
+            out.max.y = std::max(out.max.y, world.max.y);
+            out.max.z = std::max(out.max.z, world.max.z);
+        }
+        return out;
     }
     layout::WorldAabbMm out{};
     bool first = true;
@@ -213,9 +246,37 @@ layout::WorldAabbMm SlicePreview::overallAabb() const {
     return out;
 }
 
+double SlicePreview::layerRangeZ0Mm() const {
+    // 下界取补偿实体底面与各根未抑制支撑实际世界底面的最小值；不得写死 z=0。
+    if (!hasPlacedShapeMm()) {
+        return overallAabb().min.z;
+    }
+    const layout::WorldAabbMm shape = placedShapeAabb();
+    double z0 = shape.min.z;
+    for (const SupportPrismMm& prism : m_supportPrisms) {
+        const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(prism.localBox, prism.pose);
+        z0 = std::min(z0, world.min.z);
+    }
+    return z0;
+}
+
+double SlicePreview::layerRangeZ1Mm() const {
+    if (!hasPlacedShapeMm()) {
+        return overallAabb().max.z;
+    }
+    const layout::WorldAabbMm shape = placedShapeAabb();
+    double z1 = shape.max.z;
+    for (const SupportPrismMm& prism : m_supportPrisms) {
+        const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(prism.localBox, prism.pose);
+        z1 = std::max(z1, world.max.z);
+    }
+    return z1;
+}
+
 SliceContour SlicePreview::rectangleContour(const layout::WorldAabbMm& box) const {
     SliceContour c;
     c.closed = true;
+    c.role = SliceContourRole::Part;
     c.points = {
         {box.min.x, box.min.y}, {box.max.x, box.min.y}, {box.max.x, box.max.y},
         {box.min.x, box.max.y}, {box.min.x, box.min.y},
@@ -226,11 +287,33 @@ SliceContour SlicePreview::rectangleContour(const layout::WorldAabbMm& box) cons
 SliceContour SlicePreview::brokenContour(const layout::WorldAabbMm& box) const {
     SliceContour c;
     c.closed = false;
+    c.role = SliceContourRole::Part;
     c.points = {
         {box.min.x, box.min.y},
         {box.max.x, box.min.y},
         {box.max.x, box.max.y},
     };
+    return c;
+}
+
+SliceContour SlicePreview::supportPrismContour(const SupportPrismMm& prism) const {
+    // 偏航支撑水平截面：与 trianglesForSupportPrism 同一 localBox+pose 的真实棱柱底面四角，
+    // 绕 Z 偏航不改变水平截面多边形；不用世界轴对齐外包。
+    SliceContour c;
+    c.closed = true;
+    c.role = SliceContourRole::Support;
+    const layout::Vec3Mm corners[4] = {
+        {prism.localBox.min.x, prism.localBox.min.y, prism.localBox.min.z},
+        {prism.localBox.max.x, prism.localBox.min.y, prism.localBox.min.z},
+        {prism.localBox.max.x, prism.localBox.max.y, prism.localBox.min.z},
+        {prism.localBox.min.x, prism.localBox.max.y, prism.localBox.min.z},
+    };
+    c.points.reserve(5);
+    for (const layout::Vec3Mm& local : corners) {
+        const layout::Vec3Mm w = layout::transformLocalPointYaw(local, prism.pose);
+        c.points.push_back({w.x, w.y});
+    }
+    c.points.push_back(c.points.front());
     return c;
 }
 
@@ -271,11 +354,22 @@ std::vector<SliceContour> SlicePreview::sectionContoursAtZ(double zMidMm) const 
             continue;
         }
         SliceContour c = discretizeWire(TopoDS::Wire(wireShape));
+        c.role = SliceContourRole::Part;
         if (!c.points.empty()) {
             contours.push_back(std::move(c));
         }
     }
     return contours;
+}
+
+void SlicePreview::appendSupportContoursAtZ(double zMidMm, std::vector<SliceContour>& contours) const {
+    for (const SupportPrismMm& prism : m_supportPrisms) {
+        const layout::WorldAabbMm world = layout::worldAabbFromLocalYaw(prism.localBox, prism.pose);
+        if (!(zMidMm > world.min.z + 1e-12 && zMidMm < world.max.z - 1e-12)) {
+            continue;
+        }
+        contours.push_back(supportPrismContour(prism));
+    }
 }
 
 void SlicePreview::rebuildLayersFromPrisms() {
@@ -325,13 +419,13 @@ void SlicePreview::rebuildLayersFromPlacedShape() {
 
     const double t = layerThicknessMm();
     const layout::WorldAabbMm aabb = overallAabb();
-    const double z0 = aabb.min.z;
-    const double z1 = aabb.max.z;
+    const double z0 = layerRangeZ0Mm();
+    const double z1 = layerRangeZ1Mm();
     if (!(t > 0.0) || !(z1 > z0)) {
         return;
     }
 
-    // 顶满 / 超包络件：不在包络失败前生成数千层。
+    // 顶满 / 超包络件：不在包络失败前生成数千层。包络用并集 AABB；层下界不写死 0。
     const EnvelopeVerdict extents = checkConservativeAabbExtentsMm(aabb.sizeX(), aabb.sizeY(), aabb.sizeZ());
     if (extents != EnvelopeVerdict::Accept || aabb.max.z >= BuildEnvelopeMm::kHeightZ || aabb.min.z < 0.0) {
         return;
@@ -353,6 +447,7 @@ void SlicePreview::rebuildLayersFromPlacedShape() {
             layer.contours.push_back(brokenContour(aabb));
         } else {
             layer.contours = sectionContoursAtZ(layer.zMidMm);
+            appendSupportContoursAtZ(layer.zMidMm, layer.contours);
         }
         m_layers.push_back(std::move(layer));
     }
@@ -459,6 +554,14 @@ std::vector<std::uint8_t> SlicePreview::serializePreviewRecord() const {
     } else {
         out << "source=synthetic-aabb-prism;not-opened-compensation-solid-slice\n";
     }
+    if (hasPlacedShapeMm() && !m_supportPrisms.empty()) {
+        out << "support_prisms=" << m_supportPrisms.size()
+            << ";support-horizontal-section-from-local-yaw-prism;roles-separate;not-boolean-merged-part\n";
+    } else if (hasPlacedShapeMm()) {
+        out << "support_prisms=0;no-unsuppressed-second-pass-support-contours\n";
+    }
+    out << "preview=internal-slice-preview;not-machine-ready-slice;not-calibrated;not-CLI;not-SLC;"
+           "not-MakeStar-executable\n";
     out << "device=" << deviceId() << "\n";
     out << "material=" << ProcessWindowRecord::material() << "\n";
     out << "layer_thickness_mm=" << layerThicknessMm() << "\n";
@@ -470,7 +573,8 @@ std::vector<std::uint8_t> SlicePreview::serializePreviewRecord() const {
             << " z_top=" << layer.zTopMm << " contours=" << layer.contours.size()
             << " empty=" << (layer.empty() ? 1 : 0) << "\n";
         for (const SliceContour& c : layer.contours) {
-            out << "  contour closed=" << (c.closed ? 1 : 0) << " points=" << c.points.size();
+            out << "  contour role=" << sliceContourRoleLabel(c.role) << " closed=" << (c.closed ? 1 : 0)
+                << " points=" << c.points.size();
             for (const Vec2Mm& p : c.points) {
                 out << " (" << p.x << "," << p.y << ")";
             }
