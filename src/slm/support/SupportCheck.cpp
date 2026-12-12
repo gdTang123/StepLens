@@ -3,14 +3,19 @@
 #include "slm/common/ProcessWindow.h"
 #include "slm/layout/LayoutCheck.h"
 
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <TopAbs.hxx>
 #include <TopExp_Explorer.hxx>
@@ -19,10 +24,14 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
+#include <gp_Vec.hxx>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -174,65 +183,60 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
     if (zLo > world.max.z + 1e-9) {
         return false;
     }
-    // 顶面附着带内留给贴合闸；柱身采样止于顶面以下附着带。
+    // 顶面附着带内留给贴合闸；柱身交集体积止于顶面以下附着带。
     const double zHi = world.max.z - kAttachmentBandMm;
-    // 柱身截面：局部 XY 中心 + 四角 + 四边中点（绕 Z 变到板系）。不得只采世界 AABB 中心线。
     const double lx0 = support.localBox.min.x;
     const double ly0 = support.localBox.min.y;
     const double lx1 = support.localBox.max.x;
     const double ly1 = support.localBox.max.y;
-    const double lxm = 0.5 * (lx0 + lx1);
-    const double lym = 0.5 * (ly0 + ly1);
-    const layout::Vec3Mm localXy[9] = {
-        {lxm, lym, support.localBox.min.z}, {lx0, ly0, support.localBox.min.z},
-        {lx1, ly0, support.localBox.min.z}, {lx1, ly1, support.localBox.min.z},
-        {lx0, ly1, support.localBox.min.z}, {lxm, ly0, support.localBox.min.z},
-        {lx1, lym, support.localBox.min.z}, {lxm, ly1, support.localBox.min.z},
-        {lx0, lym, support.localBox.min.z},
-    };
-    double sampleX[9];
-    double sampleY[9];
-    for (int i = 0; i < 9; ++i) {
-        const auto w = layout::transformLocalPointYaw(localXy[i], support.pose);
-        sampleX[i] = w.x;
-        sampleY[i] = w.y;
-    }
-    TopoDS_Shape classifyShape = solid;
-    if (classifyShape.ShapeType() != TopAbs_SOLID) {
-        TopExp_Explorer solidIt(classifyShape, TopAbs_SOLID);
-        if (!solidIt.More()) {
-            return false;
-        }
-        classifyShape = solidIt.Current();
-    }
-    BRepClass3d_SolidClassifier classifier(classifyShape);
-    const auto probeInside = [&](double x, double y, double z) -> bool {
-        if (z > world.max.z + 1e-9 || z < world.min.z - 1e-9) {
-            return false;
-        }
-        classifier.Perform(gp_Pnt(x, y, z), 1.0e-6);
-        return classifier.State() == TopAbs_IN;
-    };
-    const auto anyXyInsideAtZ = [&](double z) -> bool {
-        for (int i = 0; i < 9; ++i) {
-            if (probeInside(sampleX[i], sampleY[i], z)) {
-                return true;
-            }
-        }
+    if (!(lx1 > lx0 + 1.0e-12) || !(ly1 > ly0 + 1.0e-12)) {
         return false;
-    };
-    if (!(zHi > zLo)) {
-        return anyXyInsideAtZ(zLo);
     }
-    const double span = zHi - zLo;
-    const int steps = std::max(1, static_cast<int>(std::ceil(span / 1.0)));
-    for (int i = 0; i <= steps; ++i) {
-        const double t = static_cast<double>(i) / static_cast<double>(steps);
-        if (anyXyInsideAtZ(zLo + t * span)) {
-            return true;
+    // 偏航绕 Z：世界 z = 局部 z + 平移 z。柱身高度限在附着带之上、顶面附着带之下。
+    const double tz = support.pose.translation.z;
+    double localZ0 = std::max(support.localBox.min.z, zLo - tz);
+    double localZ1 = std::min(support.localBox.max.z, zHi - tz);
+    if (!(localZ1 > localZ0 + 1.0e-9)) {
+        // 上下附着带重叠时仍在 zLo 处留一薄片，覆盖短柱自底穿入。
+        localZ0 = std::max(support.localBox.min.z, zLo - tz);
+        localZ1 = std::min(support.localBox.max.z, localZ0 + 1.0e-3);
+        if (!(localZ1 > localZ0 + 1.0e-12)) {
+            return false;
         }
     }
-    return false;
+
+    BRepPrimAPI_MakeBox boxMaker(gp_Pnt(lx0, ly0, localZ0), gp_Pnt(lx1, ly1, localZ1));
+    const TopoDS_Shape boxLocal = boxMaker.Shape();
+    if (boxLocal.IsNull()) {
+        return false;
+    }
+    gp_Trsf rotate;
+    if (std::abs(support.pose.yawRadians) > 1.0e-15) {
+        rotate.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), support.pose.yawRadians);
+    }
+    gp_Trsf translate;
+    translate.SetTranslation(
+        gp_Vec(support.pose.translation.x, support.pose.translation.y, support.pose.translation.z));
+    const gp_Trsf combined = translate.Multiplied(rotate);
+    BRepBuilderAPI_Transform placed(boxLocal, combined, Standard_True);
+    const TopoDS_Shape columnBody = placed.Shape();
+    if (columnBody.IsNull() || solid.IsNull()) {
+        return false;
+    }
+
+    BRepAlgoAPI_Common common(columnBody, solid);
+    common.Build();
+    if (!common.IsDone()) {
+        return false;
+    }
+    const TopoDS_Shape intersection = common.Shape();
+    if (intersection.IsNull()) {
+        return false;
+    }
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(intersection, props);
+    // 面接触体积为 0；仅正体积交集体视为柱身穿入（不得用点阵代替）。
+    return props.Mass() > 1.0e-6;
 }
 
 namespace {
@@ -340,8 +344,8 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         const bool topNearGlobalZmin = std::abs(world.max.z - footprintZmin) <= kAttachmentBandMm + 1e-6;
         const bool meshDrivenOverhangTop = compensationMeshDriven && hasFootprint && !topNearGlobalZmin;
 
-        // opened：沿柱身实体分类须在近底「顶须贴 zmin」短路之前；合法底面附着不进入该采样。
-        // 空腔与实体穿入的区分依据实体本身，不得只采近底一点，也不得靠「自底板升起」放行。
+        // opened：柱身与实体交集体积须在近底「顶须贴 zmin」短路之前判定；合法底面附着不进入本闸。
+        // 空腔与实体穿入的区分依据实体体积关系，不得只靠有限采样点，也不得靠「自底板升起」放行。
         if (hasFootprint &&
             supportPenetratesSolidAboveAttachmentBand(support, *footprintShapeMm, footprintZmin)) {
             result.status = SupportCheckStatus::InterferenceFailed;
@@ -351,7 +355,7 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
 
         // 近底方案 S：AABB 附着带外交叉仍失败。网格驱动且顶贴更高悬垂下表面时，
-        // 不得仅因与零件世界 AABB 体积交叉误杀空腔柱；穿入由上方实体分类闸闭门（包络闸不变）。
+        // 不得仅因与零件世界 AABB 体积交叉误杀空腔柱；穿入由上方交集体积闸闭门（包络闸不变）。
         if (!meshDrivenOverhangTop && clearInterferenceBeyondAttachment(world, partWorld)) {
             result.status = SupportCheckStatus::InterferenceFailed;
             result.message = "支撑与零件围拥盒明显交叉（超出接触/附着带）;second-pass-obvious-interference";

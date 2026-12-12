@@ -11,6 +11,7 @@
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <Bnd_Box.hxx>
 #include <TopoDS_Shape.hxx>
+#include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
@@ -559,6 +560,77 @@ TEST(SlmSupportPlan, MeshDrivenFloorRisePenetrationAboveAttachmentBandFails) {
     EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed)
         << result.message;
     EXPECT_NE(result.message.find("second-pass-obvious-interference"), std::string::npos) << result.message;
+    EXPECT_NE(result.message.find("classifier-in-above-attachment-band"), std::string::npos)
+        << result.message;
+    EXPECT_FALSE(result.mayExport());
+}
+
+// 网格驱动：窄刺落在既有 9 点截面采样之外（四分点），点采样会漏判；交集体积须失败且不得导出。
+TEST(SlmSupportPlan, MeshDrivenNarrowSectionInteriorPenetrationFails) {
+    const double tx = 90.0;
+    const double ty = 100.0;
+    const double tz = 14.0;
+    // 两垫块 + 桥，并在空腔四分点处加细刺（不落在中心/角/边中点）。
+    const TopoDS_Shape padsBridge = twoPadOverhangLocalMm(6.0, 4.0);
+    // 计划柱：中心 (20,10)、半宽 10×6 → 截面 x[10,30] y[4,16]；9 点 x∈{10,20,30} y∈{4,10,16}。
+    // 四分点 (15,7) 落在点阵空隙；细刺 0.8×0.8×[2,5.5]。
+    const TopoDS_Shape spike = BRepPrimAPI_MakeBox(gp_Pnt(14.6, 6.6, 2.0), gp_Pnt(15.4, 7.4, 5.5)).Shape();
+    BRepAlgoAPI_Fuse fuseSpike(padsBridge, spike);
+    fuseSpike.Build();
+    ASSERT_TRUE(fuseSpike.IsDone());
+    const TopoDS_Shape overhang = translateShapeMm(fuseSpike.Shape(), tx, ty, tz);
+
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    steplens::slm::layout::PlacedPart part;
+    part.id = "narrow-section-penetrate";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+    ASSERT_TRUE(plan.check().mayExport()) << plan.check().message;
+
+    const auto narrowBox = steplens::slm::layout::makeBoxFromOrigin(20.0, 12.0, tz + 5.5);
+    steplens::slm::layout::RigidPoseMm narrowPose;
+    narrowPose.translation = {tx + 20.0 - 10.0, ty + 10.0 - 6.0, 0.0};
+
+    std::string keepId;
+    for (const auto& s : plan.supports()) {
+        if (keepId.empty()) {
+            keepId = s.id;
+            continue;
+        }
+        ASSERT_TRUE(plan.suppress(s.id));
+    }
+    ASSERT_FALSE(keepId.empty());
+    ASSERT_TRUE(plan.setGeometry(keepId, narrowBox, narrowPose));
+
+    const auto world = steplens::slm::support::worldAabbOf(*plan.find(keepId));
+    EXPECT_NEAR(world.min.z, 0.0, 1.0e-6);
+    EXPECT_GT(world.max.z, zmin + 0.5);
+    EXPECT_LT(world.max.z, tz + 6.0);
+    // 确认既有 9 点 XY 均不落入细刺外包（回归：点采样会漏、体积交不得漏）。
+    const double spikeX0 = tx + 14.6;
+    const double spikeX1 = tx + 15.4;
+    const double spikeY0 = ty + 6.6;
+    const double spikeY1 = ty + 7.4;
+    const double sampleXs[3] = {world.min.x, 0.5 * (world.min.x + world.max.x), world.max.x};
+    const double sampleYs[3] = {world.min.y, 0.5 * (world.min.y + world.max.y), world.max.y};
+    for (double sx : sampleXs) {
+        for (double sy : sampleYs) {
+            EXPECT_FALSE(sx >= spikeX0 && sx <= spikeX1 && sy >= spikeY0 && sy <= spikeY1)
+                << "sample (" << sx << "," << sy << ") must miss narrow spike";
+        }
+    }
+
+    const auto result = plan.check();
+    EXPECT_EQ(result.status, steplens::slm::support::SupportCheckStatus::InterferenceFailed)
+        << result.message;
     EXPECT_NE(result.message.find("classifier-in-above-attachment-band"), std::string::npos)
         << result.message;
     EXPECT_FALSE(result.mayExport());
