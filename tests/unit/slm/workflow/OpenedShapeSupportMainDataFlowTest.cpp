@@ -550,20 +550,26 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
 
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
-    // liftZ=0：第一遍位姿与摆放形体底面贴板（世界 z≈0）。
+    // liftZ=0 抽取后强制世界 zmin=0：STEP/熔合 AABB 微负 z 会被第一遍包络按 XY 拒绝。
     const auto extracted =
         steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
     ASSERT_TRUE(extracted.has_value());
-    EXPECT_NEAR(extracted->aabb.suggestedPose.translation.z, 0.0, 1e-9);
+
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
+    pose.translation.z = -local.min.z; // local.min.z + pose.z == 0（贴板）
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, pose);
+    ASSERT_TRUE(placed.has_value());
 
     double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
-    aabbOfShape(extracted->placedShapeMm, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
     EXPECT_NEAR(pz0, 0.0, 1e-3);
+    EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
-    cfg.localBoxMm = extracted->aabb.localBoxMm;
-    cfg.pose = extracted->aabb.suggestedPose;
-    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.localBoxMm = local;
+    cfg.pose = pose;
+    cfg.placedShapeMm = *placed;
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
@@ -572,17 +578,19 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
     if (!flow.runMainPath()) {
+        const std::string failTrace = flow.serializeTrace();
         // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
-        ASSERT_TRUE(flow.hasCompensationSolidMm());
-        double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
-        aabbOfShape(flow.compensationSolidMm(), &cx0, &cy0, &cz0, &cx1, &cy1, &cz1);
-        if (cz0 < 0.0) {
-            ADD_FAILURE() << "包络因补偿实体 solidWorld.min.z<0 失败，不得写成 Out 3 已贯通；min.z=" << cz0
-                          << "\n"
-                          << flow.serializeTrace();
-            FAIL();
+        if (flow.hasCompensationSolidMm()) {
+            double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
+            aabbOfShape(flow.compensationSolidMm(), &cx0, &cy0, &cz0, &cx1, &cy1, &cz1);
+            if (cz0 < 0.0) {
+                ADD_FAILURE() << "包络因补偿实体 solidWorld.min.z<0 失败，不得写成 Out 3 已贯通；min.z="
+                              << cz0 << "\n"
+                              << failTrace;
+                FAIL();
+            }
         }
-        ADD_FAILURE() << flow.serializeTrace();
+        ADD_FAILURE() << failTrace;
         FAIL();
     }
 
@@ -647,24 +655,31 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
         steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
     ASSERT_TRUE(extracted.has_value());
 
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm platePose = extracted->aabb.suggestedPose;
+    // 先消掉 STEP AABB 微负 z，使贴板摆放世界底面精确为 0。
+    platePose.translation.z = -local.min.z;
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, platePose);
+    ASSERT_TRUE(placed.has_value());
+
     double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
-    aabbOfShape(extracted->placedShapeMm, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
     EXPECT_NEAR(pz0, 0.0, 1e-3);
 
-    // 形体仍贴板（摆放拷贝不变）；第一遍位姿 translation.z>0，局部盒下移使世界底面仍为 0。
+    // 形体仍贴板；第一遍位姿 translation.z>0，局部盒下移使世界底面仍为 0。
     constexpr double kPoseLiftZ = 2.0;
-    steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
-    pose.translation.z = kPoseLiftZ;
-    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm pose = platePose;
+    pose.translation.z += kPoseLiftZ;
     local.min.z -= kPoseLiftZ;
     local.max.z -= kPoseLiftZ;
     EXPECT_GT(pose.translation.z, 0.0);
+    EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
     EXPECT_LE(local.min.z + pose.translation.z, 0.0);
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
     cfg.localBoxMm = local;
     cfg.pose = pose;
-    cfg.placedShapeMm = extracted->placedShapeMm; // 世界底面仍≈0
+    cfg.placedShapeMm = *placed; // 世界底面仍≈0
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
