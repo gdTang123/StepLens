@@ -34,9 +34,10 @@ struct SupportCheckResult {
     }
 };
 
-// 附着带以上：柱身实体（限顶面附着带之下）与补偿实体做布尔交，交集体积大于阈则判穿入。
-// 不得只靠有限截面/高度采样点（加密点阵仍有空隙）。合法底面附着（顶贴 zmin）不进入本闸。
-// 供 SupportCheck 与 TaskPack 共用；不得以「自底板升起」代替本判定。
+// 附着带以上：柱身实体（限顶面附着带之下）与补偿实体做布尔交，交集体积绝对值大于阈则判穿入。
+// 不得只靠有限截面/高度采样点。合法底面附着（顶贴 zmin）短路返回不穿入。
+// 布尔未完成、交集句柄无效、柱身盒/实体构造失败等无法得出可靠体积时，返回穿入（不得放行）。
+// 布尔成功且无体积交（含面接触体积 0）仍为不穿入。供 SupportCheck 与 TaskPack 共用。
 [[nodiscard]] bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
                                                              const TopoDS_Shape& solid, double footprintZmin);
 

@@ -176,12 +176,14 @@ bool supportTopCornersInsideFootprint(const SupportDefinition& support, const To
 bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support, const TopoDS_Shape& solid,
                                                double footprintZmin) {
     const layout::WorldAabbMm world = worldAabbOf(support);
+    // 合法底面附着短路：顶未高出全局底面附着带 → 不进入柱身穿入闸（不是失败开口）。
     if (!(world.max.z > footprintZmin + kAttachmentBandMm + 1e-9)) {
         return false;
     }
     const double zLo = footprintZmin + kAttachmentBandMm + 1.0e-3;
     if (zLo > world.max.z + 1e-9) {
-        return false;
+        // 无法构造可靠柱身高度带：按干涉失败，不得当作不穿入。
+        return true;
     }
     // 顶面附着带内留给贴合闸；柱身交集体积止于顶面以下附着带。
     const double zHi = world.max.z - kAttachmentBandMm;
@@ -190,7 +192,7 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
     const double lx1 = support.localBox.max.x;
     const double ly1 = support.localBox.max.y;
     if (!(lx1 > lx0 + 1.0e-12) || !(ly1 > ly0 + 1.0e-12)) {
-        return false;
+        return true;
     }
     // 偏航绕 Z：世界 z = 局部 z + 平移 z。柱身高度限在附着带之上、顶面附着带之下。
     const double tz = support.pose.translation.z;
@@ -201,14 +203,14 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
         localZ0 = std::max(support.localBox.min.z, zLo - tz);
         localZ1 = std::min(support.localBox.max.z, localZ0 + 1.0e-3);
         if (!(localZ1 > localZ0 + 1.0e-12)) {
-            return false;
+            return true;
         }
     }
 
     BRepPrimAPI_MakeBox boxMaker(gp_Pnt(lx0, ly0, localZ0), gp_Pnt(lx1, ly1, localZ1));
     const TopoDS_Shape boxLocal = boxMaker.Shape();
     if (boxLocal.IsNull()) {
-        return false;
+        return true;
     }
     gp_Trsf rotate;
     if (std::abs(support.pose.yawRadians) > 1.0e-15) {
@@ -221,22 +223,29 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
     BRepBuilderAPI_Transform placed(boxLocal, combined, Standard_True);
     const TopoDS_Shape columnBody = placed.Shape();
     if (columnBody.IsNull() || solid.IsNull()) {
-        return false;
+        return true;
     }
 
     BRepAlgoAPI_Common common(columnBody, solid);
     common.Build();
     if (!common.IsDone()) {
-        return false;
+        // 布尔未完成：无法得出可靠交集体积，按穿入失败闭门。
+        return true;
     }
     const TopoDS_Shape intersection = common.Shape();
+    // OCCT：布尔成功且两体无体积交时，Shape 通常为非 Null 空复合体，体积为 0。
+    // IsNull 表示结果句柄无效（运算失败/结果无效），不是「成功的空交集」。
     if (intersection.IsNull()) {
-        return false;
+        return true;
     }
     GProp_GProps props;
     BRepGProp::VolumeProperties(intersection, props);
-    // 面接触体积为 0；仅正体积交集体视为柱身穿入（不得用点阵代替）。
-    return props.Mass() > 1.0e-6;
+    const double volume = props.Mass();
+    if (!std::isfinite(volume)) {
+        return true;
+    }
+    // 面接触或成功空交集：体积为 0 → 不穿入。负体积不得漏判（取绝对值）。
+    return std::abs(volume) > 1.0e-6;
 }
 
 namespace {
