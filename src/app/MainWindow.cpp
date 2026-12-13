@@ -2,6 +2,7 @@
 
 #include "app/FileAssociation.h"
 #include "app/MeasureUiPolicy.h"
+#include "app/OpenedMainPathWire.h"
 #include "app/settings/Settings.h"
 #include "core/LifecycleTrace.h"
 #include "core/Log.h"
@@ -11,6 +12,10 @@
 #include "model/DocumentRelease.h"
 #include "pipeline/LoadPipeline.h"
 #include "pipeline/SceneHost.h"
+#include "slm/ui/OpenedDocumentAabb.h"
+#include "slm/ui/OpenedDocumentShape.h"
+#include "slm/ui/ProcessOverlayChannel.h"
+#include "slm/ui/SlmWorkbenchPanel.h"
 #include "ui/AssemblyTreePanel.h"
 #include "ui/LoadingOverlay.h"
 #include "ui/PropertyPanel.h"
@@ -27,6 +32,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
@@ -66,6 +72,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -533,6 +540,14 @@ void MainWindow::buildMenus() {
                "缩放：滚轮，以光标为中心\n"
                "退出：Alt+F4 或文件 - 退出"));
     });
+    auto* slmMenu = menuBar()->addMenu(tr("SLM"));
+    auto* slmPanelAction = slmMenu->addAction(tr("打开参考与内部切片预览面板..."));
+    slmPanelAction->setObjectName(QStringLiteral("actionSlmWorkbenchPanel"));
+    slmPanelAction->setToolTip(tr("打开 SLM 参考与内部切片预览面板。含内部切片预览（非上机层片）；"
+                                  "不含排版、支撑编辑或上机能力。"));
+    slmPanelAction->setStatusTip(slmPanelAction->toolTip());
+    connect(slmPanelAction, &QAction::triggered, this, &MainWindow::showSlmWorkbenchPanel);
+
     auto* settingsMenu = menuBar()->addMenu(tr("设置"));
     auto* associate = settingsMenu->addAction(tr("文件关联"));
     associate->setCheckable(true);
@@ -599,13 +614,25 @@ void MainWindow::openPath(const QString& file) {
     if (limits.configInvalid)
         Log::info("内存比例配置异常，使用默认值继续打开文件");
     m_recentFileRecorded = false;
+    m_openedMainPathAttempted = false;
+    m_lastOpenedSlicePreviewTaskPackDirectory.clear();
+    if (m_slmPanel != nullptr) {
+        m_slmPanel->clearOpenedSlicePreview();
+    }
+    m_currentOpenPath = pathFromUtf8(file);
+    if (m_slmOverlay != nullptr) {
+        m_slmOverlay->bindOriginalPath(m_currentOpenPath);
+    }
     const auto pause =
         m_dumpDir.isEmpty() ? std::chrono::milliseconds(0) : std::chrono::milliseconds(kDumpPauseMs);
-    m_pipeline->open(pathFromUtf8(file), pause);
+    m_pipeline->open(m_currentOpenPath, pause);
     if (!m_closeWhileBusyArmed && qEnvironmentVariableIsSet("STEPLENS_CLOSE_WHILE_BUSY") &&
         !m_pipeline->isSettled()) {
         m_closeWhileBusyArmed = true;
         lifecycleTrace("close-while-busy-request", "after-open");
+        // Viewer/QWindow 路径上 closeEvent 可能晚于 settle，或要等 exec 才投递。
+        // 先挂 0 延时兜底，再同步 close；closeEvent 以 armed 为准走 busy 快退。
+        QTimer::singleShot(0, this, &QWidget::close);
         close();
         return;
     }
@@ -642,6 +669,9 @@ void MainWindow::refreshUi() {
                 m_propertyPanel->clearNode();
                 m_propertyPanel->clearMeasurements();
             }
+            refreshOpenedDocumentAabbBinding();
+            // 文档 adopt 后若已 Ready：一次性排队主路径（不在本 tick 同步跑重活）。
+            scheduleOpenedMainPathOnceIfReady();
         }
     }
     if (const auto failure = m_pipeline->takeFailure()) {
@@ -712,6 +742,8 @@ void MainWindow::refreshUi() {
         }
     } else if (shot.activity == LoadActivity::Ready) {
         m_memoryNotice.finish();
+        // Ready 且文档已在：补一次调度（与 adopt 同 tick 或晚一拍均只跑一次）。
+        scheduleOpenedMainPathOnceIfReady();
         if (!m_recentFileRecorded && !shot.file.empty()) {
             const std::u8string fileBytes = shot.file.u8string();
             if (!Settings::instance().addRecentFile(
@@ -843,6 +875,101 @@ void MainWindow::showSelectedNode(model::NodeId id) {
     if (m_propertyPanel != nullptr && m_treeDocument != nullptr) {
         m_propertyPanel->showNode(*m_treeDocument, id, name);
     }
+    refreshOpenedDocumentAabbBinding();
+}
+
+void MainWindow::refreshOpenedDocumentAabbBinding() {
+    if (m_slmOverlay == nullptr) {
+        return;
+    }
+    if (m_treeDocument == nullptr || m_currentOpenPath.empty()) {
+        m_slmOverlay->clearOpenedDocumentShape();
+        return;
+    }
+    const auto ext = m_currentOpenPath.extension().u8string();
+    std::string format = "step";
+    if (ext == u8".igs" || ext == u8".iges" || ext == u8".IGS" || ext == u8".IGES") {
+        format = "iges";
+    }
+    std::optional<model::NodeId> nodeId;
+    if (m_hasSelection) {
+        nodeId = m_selectedId;
+    }
+    // 薄接线：优先形体拷贝适配器（含 AABB）；失败时回退只读 AABB。
+    // 不在此调用 runMainPath（方案 M 另走一次性调度，避免每 tick 重入阻塞 GUI）。
+    auto shaped = slm::ui::extractOpenedDocumentShapeMm(*m_treeDocument, nodeId, m_currentOpenPath, format,
+                                                        slm::ui::kDefaultOpenedLiftZMm);
+    if (shaped.has_value()) {
+        m_slmOverlay->bindOpenedDocumentShape(std::move(*shaped));
+        return;
+    }
+    auto summary = slm::ui::extractOpenedDocumentAabbMm(*m_treeDocument, nodeId, m_currentOpenPath, format,
+                                                        slm::ui::kDefaultOpenedLiftZMm);
+    if (!summary.has_value()) {
+        m_slmOverlay->clearOpenedDocumentShape();
+        return;
+    }
+    m_slmOverlay->clearOpenedDocumentShape();
+    m_slmOverlay->bindOpenedDocumentAabb(std::move(*summary));
+}
+
+void MainWindow::scheduleOpenedMainPathOnceIfReady() {
+    if (m_openedMainPathAttempted) {
+        return;
+    }
+    if (m_pipeline == nullptr || m_treeDocument == nullptr || m_currentOpenPath.empty()) {
+        return;
+    }
+    if (m_pipeline->snapshot().activity != LoadActivity::Ready) {
+        return;
+    }
+    // 武装后再 singleShot，避免 Ready 每 tick 重复排队；重活不在 refreshUi 同步跑。
+    m_openedMainPathAttempted = true;
+    QTimer::singleShot(0, this, [this] { tryRunOpenedMainPathOnce(); });
+}
+
+void MainWindow::tryRunOpenedMainPathOnce() {
+    if (m_pipeline == nullptr || m_treeDocument == nullptr || m_currentOpenPath.empty()) {
+        return;
+    }
+    if (m_pipeline->snapshot().activity != LoadActivity::Ready) {
+        return;
+    }
+    const auto ext = m_currentOpenPath.extension().u8string();
+    std::string format = "step";
+    if (ext == u8".igs" || ext == u8".iges" || ext == u8".IGS" || ext == u8".IGES") {
+        format = "iges";
+    }
+    std::optional<model::NodeId> nodeId;
+    if (m_hasSelection) {
+        nodeId = m_selectedId;
+    }
+    // 方案 M/N：默认不注入 midProcessDirectory / taskPackDirectory；空目录走 L 与 N 自动解析。
+    // 即使成功也不得宣传补偿效果 / 上机 / 第 1 或第 3 项无条件闭合；本机绿 ≠ 产品验收。
+    // mayExport ≠ 已落盘；taskPackSaved 才表示任务包写出（未验证；非上机；仅几何交换）。
+    // 方案 V/W/X：MainDataFlow 返回后销毁；须把该次 taskPackDirectory 交给内部切片、
+    // 三角色只读预览与成形缸排版俯视（俯视复用 W 已加载网格，不另造）。
+    const auto outcome =
+        app::runOpenedMainPathAfterShapeReady(*m_treeDocument, nodeId, m_currentOpenPath, format);
+    if (outcome.skippedNoPlacedShape) {
+        Log::info("opened-mainpath-wire skipped: no placed shape (AABB-only is not mid-path green)");
+        return;
+    }
+    if (outcome.ok && outcome.mayExport && outcome.taskPackSaved) {
+        Log::info("opened-mainpath-wire saved task pack (unverified; not machine-ready; "
+                  "STL geometry exchange only; process mid BREP ≠ machine-ready)");
+        // 保留该次任务包目录，供面板读切片预览、三角色 STL 与成形缸排版俯视；
+        // 不得销毁后重切或另造网格。
+        m_lastOpenedSlicePreviewTaskPackDirectory = outcome.taskPackDirectory;
+        applyOpenedSlicePreviewToPanelIfReady();
+        return;
+    }
+    if (outcome.ok && outcome.mayExport) {
+        Log::warn("opened-mainpath-wire mayExport but task pack not saved "
+                  "(mayExport is not disk write)");
+        return;
+    }
+    Log::warn("opened-mainpath-wire MainDataFlow closed without export");
 }
 
 void MainWindow::showPartMenu(bool hasNode, model::NodeId id, QPoint globalPos) {
@@ -951,11 +1078,76 @@ void MainWindow::endProcessNow() {
 #endif
 }
 
+void MainWindow::attachSlmOverlayChannel() {
+    if (m_slmOverlay == nullptr) {
+        return;
+    }
+    if (m_viewer != nullptr) {
+        m_slmOverlay->attach(&m_viewer->sceneHost(), [this] {
+            if (m_viewer != nullptr) {
+                m_viewer->redraw();
+            }
+        });
+    } else if (m_nullHost != nullptr) {
+        m_slmOverlay->attach(m_nullHost.get(), [] {});
+    }
+    if (!m_currentOpenPath.empty()) {
+        m_slmOverlay->bindOriginalPath(m_currentOpenPath);
+    }
+    refreshOpenedDocumentAabbBinding();
+}
+
+void MainWindow::applyOpenedSlicePreviewToPanelIfReady() {
+    if (m_slmPanel == nullptr || m_lastOpenedSlicePreviewTaskPackDirectory.empty()) {
+        return;
+    }
+    // 读该次保存的内部切片预览与三角色 STL，并交给成形缸排版俯视；
+    // 不重切打开件、不另造网格、不补画被抑制支撑。
+    m_slmPanel->setOpenedSlicePreviewTaskPackDirectory(m_lastOpenedSlicePreviewTaskPackDirectory);
+}
+
+void MainWindow::showSlmWorkbenchPanel() {
+    if (m_slmOverlay == nullptr) {
+        m_slmOverlay = std::make_unique<slm::ui::ProcessOverlayChannel>();
+    }
+    attachSlmOverlayChannel();
+    if (m_slmDock == nullptr) {
+        m_slmPanel = new slm::ui::SlmWorkbenchPanel(m_slmOverlay.get(), this);
+        m_slmDock = new QDockWidget(slm::ui::SlmWorkbenchPanel::frameworkTitle(), this);
+        m_slmDock->setObjectName(QStringLiteral("slmWorkbenchDock"));
+        m_slmDock->setWidget(m_slmPanel);
+        addDockWidget(Qt::RightDockWidgetArea, m_slmDock);
+        connect(m_slmDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+            if (visible) {
+                attachSlmOverlayChannel();
+                applyOpenedSlicePreviewToPanelIfReady();
+                return;
+            }
+            if (m_slmPanel == nullptr) {
+                return;
+            }
+            // 关闭面板：清参考层并断开叠加通道，不改磁盘上的客户原件。
+            m_slmPanel->shutdownSessionUi();
+        });
+    }
+    applyOpenedSlicePreviewToPanelIfReady();
+    m_slmDock->show();
+    m_slmDock->raise();
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (m_pipeline && !m_pipeline->isSettled()) {
+    // STEPLENS_CLOSE_WHILE_BUSY 武装后必须走 busy 快退：后台加载可能在 close 投递前
+    // 已 settle，若仍按 isSettled() 走普通关闭，隐藏窗体会留在 exec 里直到被测例杀掉。
+    // 无该环境变量时条件退化为 !isSettled()，日常关闭路径不变。
+    const bool busyCloseArmed =
+        m_closeWhileBusyArmed && qEnvironmentVariableIsSet("STEPLENS_CLOSE_WHILE_BUSY");
+    if (m_pipeline && (busyCloseArmed || !m_pipeline->isSettled())) {
         lifecycleTrace("mainwindow-closeEvent-busy", "loading-or-releasing");
         event->ignore();
+        // 清回武装位，避免残留 env+armed 扩大后续关闭语义；非生产关闭契约。
+        m_closeWhileBusyArmed = false;
         endProcessNow();
+        return;
     }
     QMainWindow::closeEvent(event);
 }

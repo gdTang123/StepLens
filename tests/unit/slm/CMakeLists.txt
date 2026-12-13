@@ -1,0 +1,10 @@
+# SLM 测试树一次写全各子目录，避免后续并行包争改本文件。
+add_subdirectory(common)
+add_subdirectory(geom)
+add_subdirectory(layout)
+add_subdirectory(support)
+add_subdirectory(deform)
+add_subdirectory(slice)
+add_subdirectory(export)
+add_subdirectory(ui)
+add_subdirectory(workflow)
