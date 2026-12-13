@@ -546,9 +546,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
     const auto midDir = dir / "mid-sup-plate-overhang-out3";
     std::filesystem::remove_all(midDir);
     std::filesystem::create_directories(midDir);
-    // 桥底 7.5：经变形/取反后仍须明显高于附着带（0.5），否则顶面落入近底足迹闸。
-    // maxTop 断言仍为 6±2，不放宽。
-    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(7.5, 2.5)));
+    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(6.0, 4.0)));
 
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
@@ -659,8 +657,7 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
     const auto midDir = dir / "mid-sup-pose-z-gt0-solid-on-plate";
     std::filesystem::remove_all(midDir);
     std::filesystem::create_directories(midDir);
-    // 与 #342 同：抬高桥底，避免补偿后顶面落入近底附着带触发足迹失败。maxTop 仍 6±2。
-    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(7.5, 2.5)));
+    ASSERT_TRUE(writeShapeStep(original, twoPadOverhangLocalMm(6.0, 4.0)));
 
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
