@@ -421,9 +421,16 @@ std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart
         maxArea = std::max(maxArea, c.area);
     }
     const double minArea = std::max(0.25, 0.05 * maxArea);
+    // 实体底面靠近底板时，贴着该底面的朝下簇会生成顶面≈zmin 的近底短柱
+    // （SupportCheck near-bottom-contour）；须跳过。实体底面明显高于底板时保留底面簇
+    // （第一遍抬离件仍可能需要）。不得无条件写成 c.minZ > zmin + kAttachmentBandMm。
+    const bool solidBottomNearPlate = !(zmin > kAttachmentBandMm);
     std::size_t added = 0;
     for (const DownCluster& c : clusters) {
         if (!(c.area >= minArea) || !(c.minZ > 0.0)) {
+            continue;
+        }
+        if (solidBottomNearPlate && !(c.minZ > zmin + kAttachmentBandMm)) {
             continue;
         }
         const double spanX = std::max(1.0e-6, c.maxX - c.minX);
@@ -546,7 +553,8 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
 
     bool meshFailed = false;
     // 方案 T：贴板（补偿实体世界底面 zmin<=0）时仍收集高于底板的悬垂朝下簇；
-    // 不得照搬方案 Q 的 allowPlateLevelPart=false 提前返回。底板簇 minZ<=0 仍跳过。
+    // 不得照搬方案 Q 的 allowPlateLevelPart=false 提前返回。
+    // 底板簇：minZ<=0 跳过；实体底面靠近底板时，贴着该底面的簇亦跳过（见 appendSupportsFromDownwardMesh）。
     const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/true, &meshFailed);
     if (added == 0) {
         m_meshGenerateFailed = meshFailed;

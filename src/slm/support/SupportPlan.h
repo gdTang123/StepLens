@@ -60,8 +60,8 @@ public:
     [[nodiscard]] std::size_t generateEditableSupports();
 
     // 方案 Q / T：对已摆放补偿实体离散三角化，按下表面朝下三角面聚类布置可编辑棱柱。
-    // 方案 T：贴板时仍布置高于底板的悬垂（簇 minZ<=0 仍跳过）。成功置 meshDriven；
-    // 失败返回 0 且不回退单根 40% 规则棱柱。
+    // 方案 T：贴板时仍布置高于底板的悬垂（簇 minZ<=0 跳过；实体底面靠近底板时贴底面簇亦跳过）。
+    // 成功置 meshDriven；失败返回 0 且不回退单根 40% 规则棱柱。
     [[nodiscard]] std::size_t generateFromCompensationMesh();
 
     [[nodiscard]] std::size_t supportCount() const noexcept;
@@ -94,6 +94,7 @@ private:
     [[nodiscard]] std::size_t generateFromWorldAabb();
     [[nodiscard]] std::size_t generateFromPlacedShape();
     // 由朝下三角面簇布置棱柱。allowPlateLevelPart：贴板（zmin<=0）时仍收集高于底板的悬垂。
+    // 实体底面靠近底板时跳过贴着该底面的簇（避免近底短柱）；抬离底面时保留底面簇。
     // 成功返回条数；失败返回 0（由调用方决定是否回退规则棱柱 / 置失败标志）。
     [[nodiscard]] std::size_t appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed);
 

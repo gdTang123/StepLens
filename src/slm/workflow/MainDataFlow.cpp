@@ -1071,7 +1071,7 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
         if (regenerateSupports) {
             // 方案 Q：足迹来自补偿网格；夹具用完整实体盒钳制（不再用近底缩盒 40% 规则棱柱）。
             // 方案 T：不得因第一遍位姿 translation.z<=0 且补偿实体世界底面<=0 而跳过调用；
-            // 贴板悬垂仍走 generateFromCompensationMesh（簇 minZ<=0 仍不算悬垂）。
+            // 贴板悬垂仍走 generateFromCompensationMesh（近底/贴底面簇不算悬垂，真正悬垂簇保留）。
             // 包络因 solidWorld.min.z<0 拒绝的情况不关闭、不写成已贯通。
             m_support2.setFixturePart(secondFull);
             m_support2.setPlacedFixtureShapeMm(placedSolid);
