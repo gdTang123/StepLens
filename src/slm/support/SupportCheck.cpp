@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 namespace steplens::slm::support {
@@ -250,9 +251,9 @@ bool supportPenetratesSolidAboveAttachmentBand(const SupportDefinition& support,
 
 namespace {
 
-// 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
-bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const TopoDS_Shape& solid,
-                                     double maxDistMm) {
+// 与网格驱动贴合闸同一套顶面 5 点：四角 + 顶面中心；距离为 BRepExtrema_DistShapeShape(顶点, 实体)。
+bool supportTopSampleDistancesMm(const SupportDefinition& support, const TopoDS_Shape& solid, double dists[5],
+                                 double* maxDistOut) {
     const layout::Vec3Mm locals[5] = {
         {support.localBox.min.x, support.localBox.min.y, support.localBox.max.z},
         {support.localBox.max.x, support.localBox.min.y, support.localBox.max.z},
@@ -261,15 +262,34 @@ bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const Top
         {0.5 * (support.localBox.min.x + support.localBox.max.x),
          0.5 * (support.localBox.min.y + support.localBox.max.y), support.localBox.max.z},
     };
-    for (const auto& local : locals) {
-        const auto w = layout::transformLocalPointYaw(local, support.pose);
+    double maxDist = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        const auto w = layout::transformLocalPointYaw(locals[i], support.pose);
         const TopoDS_Vertex vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(w.x, w.y, w.z)).Vertex();
         BRepExtrema_DistShapeShape dist(vertex, solid);
         dist.Perform();
         if (!dist.IsDone() || dist.NbSolution() < 1) {
             return false;
         }
-        if (dist.Value() > maxDistMm + 1.0e-6) {
+        dists[i] = dist.Value();
+        maxDist = std::max(maxDist, dists[i]);
+    }
+    if (maxDistOut != nullptr) {
+        *maxDistOut = maxDist;
+    }
+    return true;
+}
+
+// 方案 Q：支撑顶面采样点到补偿实体表面距离须在附着带内（贴合可测）。
+bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const TopoDS_Shape& solid,
+                                     double maxDistMm) {
+    double dists[5] = {};
+    double maxDist = 0.0;
+    if (!supportTopSampleDistancesMm(support, solid, dists, &maxDist)) {
+        return false;
+    }
+    for (double d : dists) {
+        if (d > maxDistMm + 1.0e-6) {
             return false;
         }
     }
@@ -277,6 +297,51 @@ bool supportTopAdheresToSolidSurface(const SupportDefinition& support, const Top
 }
 
 } // namespace
+
+void dumpSupportTopAdhereDiag(const char* tag, const TopoDS_Shape& solid,
+                              const std::vector<SupportDefinition>& supports) {
+    double solidMinZ = 0.0;
+    double solidMaxZ = 0.0;
+    int hasSolid = 0;
+    if (!solid.IsNull()) {
+        Bnd_Box box;
+        BRepBndLib::Add(solid, box);
+        box.SetGap(0.0);
+        if (!box.IsVoid()) {
+            hasSolid = 1;
+            solidMinZ = box.CornerMin().Z();
+            solidMaxZ = box.CornerMax().Z();
+        }
+    }
+    std::size_t active = 0;
+    for (const SupportDefinition& s : supports) {
+        if (!s.suppressed) {
+            ++active;
+        }
+    }
+    std::fprintf(stderr,
+                 "STEPLENS-1205-107-DIAG %s compensationSolid world.min.z=%.9g world.max.z=%.9g "
+                 "hasSolid=%d support-count=%zu activeUnsuppressed=%zu kAttachmentBandMm=%.9g\n",
+                 tag != nullptr ? tag : "(null)", solidMinZ, solidMaxZ, hasSolid, supports.size(), active,
+                 kAttachmentBandMm);
+    for (const SupportDefinition& s : supports) {
+        if (s.suppressed) {
+            continue;
+        }
+        const layout::WorldAabbMm world = worldAabbOf(s);
+        double dists[5] = {};
+        double maxDist = 0.0;
+        const bool measured = hasSolid != 0 && supportTopSampleDistancesMm(s, solid, dists, &maxDist);
+        const int exceedsBand = (measured && maxDist > kAttachmentBandMm + 1.0e-6) ? 1 : 0;
+        std::fprintf(stderr,
+                     "STEPLENS-1205-107-DIAG %s id=%s world.min.z=%.9g world.max.z=%.9g "
+                     "dist0=%.9g dist1=%.9g dist2=%.9g dist3=%.9g dist4=%.9g maxDist=%.9g "
+                     "measured=%d exceedsBand=%d\n",
+                     tag != nullptr ? tag : "(null)", s.id.c_str(), world.min.z, world.max.z, dists[0],
+                     dists[1], dists[2], dists[3], dists[4], maxDist, measured ? 1 : 0, exceedsBand);
+    }
+    std::fflush(stderr);
+}
 
 SupportCheckResult checkSupports(const std::string& deviceId, const layout::PlacedPart& part,
                                  const std::vector<SupportDefinition>& supports,
@@ -401,6 +466,8 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
         if (meshDriven && hasSolidFixture) {
             if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {
+                // 1205-107 临时：第二遍贴合失败时打印每根未抑制支撑的顶面采样距离；不改变判定。
+                dumpSupportTopAdhereDiag("SupportCheck-mesh-top-adhere", *footprintShapeMm, supports);
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未贴合实体下表面三角面（网格驱动贴合失败）";
                 return result;
