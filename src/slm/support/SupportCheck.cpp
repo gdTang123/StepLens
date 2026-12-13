@@ -33,10 +33,41 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 namespace steplens::slm::support {
 namespace {
+
+// StepLens-1205-105：临时诊断，不改变校核结果；读完 Windows CI 后删除。
+void dumpFootprintDiag(const char* reason, double footprintZmin, double footprintZSample, bool meshDriven,
+                       std::size_t failingActiveIndex, const SupportDefinition* failing,
+                       const layout::WorldAabbMm* failingWorld, bool topNearGlobalZmin,
+                       const std::vector<SupportDefinition>& supports) {
+    std::fprintf(stderr,
+                 "STEPLENS-1205-105-DIAG SupportCheck FootprintFailed reason=%s footprintZmin=%.9g "
+                 "footprintZSample=%.9g meshDriven=%d failingActiveIndex=%zu topNearGlobalZmin=%d\n",
+                 reason, footprintZmin, footprintZSample, meshDriven ? 1 : 0, failingActiveIndex,
+                 topNearGlobalZmin ? 1 : 0);
+    if (failing != nullptr && failingWorld != nullptr) {
+        std::fprintf(stderr,
+                     "STEPLENS-1205-105-DIAG SupportCheck failing id=%s world.min.z=%.9g world.max.z=%.9g\n",
+                     failing->id.c_str(), failingWorld->min.z, failingWorld->max.z);
+    }
+    std::size_t idx = 0;
+    for (const SupportDefinition& s : supports) {
+        if (s.suppressed) {
+            continue;
+        }
+        ++idx;
+        const layout::WorldAabbMm w = worldAabbOf(s);
+        std::fprintf(stderr,
+                     "STEPLENS-1205-105-DIAG SupportCheck support[%zu] id=%s world.min.z=%.9g "
+                     "world.max.z=%.9g\n",
+                     idx, s.id.c_str(), w.min.z, w.max.z);
+    }
+    std::fflush(stderr);
+}
 
 SupportCheckResult failEnvelope(EnvelopeVerdict verdict, const char* message) {
     SupportCheckResult result;
@@ -387,12 +418,16 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
                 if (hasNearBottomContour &&
                     !supportTopCornersInsideFootprint(support, *footprintShapeMm, footprintZSample,
                                                       footprintFaces)) {
+                    dumpFootprintDiag("near-bottom-contour", footprintZmin, footprintZSample, meshDriven,
+                                      active, &support, &world, topNearGlobalZmin, supports);
                     result.status = SupportCheckStatus::FootprintFailed;
                     result.message = "支撑顶面足迹超出已摆放形体水平底面轮廓（不得用世界 AABB 底面矩形过闸）";
                     return result;
                 }
             } else if (!meshDriven) {
                 // 非网格路径不得把顶面抬到全局 zmin 附着带之外。
+                dumpFootprintDiag("top-not-in-attachment-band", footprintZmin, footprintZSample, meshDriven,
+                                  active, &support, &world, topNearGlobalZmin, supports);
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未落在已摆放形体底面附着带内";
                 return result;
@@ -401,6 +436,8 @@ SupportCheckResult checkSupports(const std::string& deviceId, const layout::Plac
         }
         if (meshDriven && hasSolidFixture) {
             if (!supportTopAdheresToSolidSurface(support, *footprintShapeMm, kAttachmentBandMm)) {
+                dumpFootprintDiag("mesh-top-adhere", footprintZmin, footprintZSample, meshDriven, active,
+                                  &support, &world, topNearGlobalZmin, supports);
                 result.status = SupportCheckStatus::FootprintFailed;
                 result.message = "支撑顶面未贴合实体下表面三角面（网格驱动贴合失败）";
                 return result;
