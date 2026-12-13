@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -53,6 +54,7 @@ struct DownTriangle {
     double cy = 0.0;
     double cz = 0.0;
     double minZ = 0.0;
+    double maxZ = 0.0; // 1205-108 临时：三角面三顶点最高 z，仅诊断
     double minX = 0.0;
     double maxX = 0.0;
     double minY = 0.0;
@@ -111,6 +113,7 @@ bool collectDownwardTriangles(const TopoDS_Shape& shape, std::vector<DownTriangl
             tri.cy = (p1.Y() + p2.Y() + p3.Y()) / 3.0;
             tri.cz = (p1.Z() + p2.Z() + p3.Z()) / 3.0;
             tri.minZ = std::min({p1.Z(), p2.Z(), p3.Z()});
+            tri.maxZ = std::max({p1.Z(), p2.Z(), p3.Z()});
             tri.minX = std::min({p1.X(), p2.X(), p3.X()});
             tri.maxX = std::max({p1.X(), p2.X(), p3.X()});
             tri.minY = std::min({p1.Y(), p2.Y(), p3.Y()});
@@ -144,6 +147,7 @@ struct DownCluster {
     double cy = 0.0;
     double cz = 0.0;
     double minZ = 0.0;
+    double maxZ = 0.0; // 1205-108 临时：簇内朝下三角面顶点最高 z，仅诊断打印用
     double minX = 0.0;
     double maxX = 0.0;
     double minY = 0.0;
@@ -185,12 +189,14 @@ std::vector<DownCluster> clusterDownwardTriangles(const std::vector<DownTriangle
             c.minY = t.minY;
             c.maxY = t.maxY;
             c.minZ = t.minZ;
+            c.maxZ = t.maxZ;
         } else {
             c.minX = std::min(c.minX, t.minX);
             c.maxX = std::max(c.maxX, t.maxX);
             c.minY = std::min(c.minY, t.minY);
             c.maxY = std::max(c.maxY, t.maxY);
             c.minZ = std::min(c.minZ, t.minZ);
+            c.maxZ = std::max(c.maxZ, t.maxZ);
         }
         c.cx += t.cx * t.area;
         c.cy += t.cy * t.area;
@@ -344,7 +350,8 @@ std::size_t SupportPlan::appendRulePrismFromFixtureLocalBox(double heightZ) {
     return 1;
 }
 
-std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed) {
+std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed,
+                                                        const char* dumpClustersDiagTag) {
     if (meshFailed != nullptr) {
         *meshFailed = false;
     }
@@ -425,6 +432,50 @@ std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart
     // （SupportCheck near-bottom-contour）；须跳过。实体底面明显高于底板时保留底面簇
     // （第一遍抬离件仍可能需要）。不得无条件写成 c.minZ > zmin + kAttachmentBandMm。
     const bool solidBottomNearPlate = !(zmin > kAttachmentBandMm);
+
+    // StepLens-1205-108 临时：打印 generateFromCompensationMesh 实际用到的朝下簇；不改变跳过/高度。
+    if (dumpClustersDiagTag != nullptr) {
+        std::fprintf(stderr,
+                     "STEPLENS-1205-108-DIAG %s downward-clusters count=%zu zmin=%.9g "
+                     "solidBottomNearPlate=%d minArea=%.9g kAttachmentBandMm=%.9g "
+                     "knownLeftTopZ=5.10125362\n",
+                     dumpClustersDiagTag, clusters.size(), zmin, solidBottomNearPlate ? 1 : 0, minArea,
+                     kAttachmentBandMm);
+        int clusterIdx = 0;
+        int matchedKnownTop = 0;
+        for (const DownCluster& c : clusters) {
+            const int skipAreaOrMinZ = (!(c.area >= minArea) || !(c.minZ > 0.0)) ? 1 : 0;
+            const int skipNearBottom106 =
+                (solidBottomNearPlate && !(c.minZ > zmin + kAttachmentBandMm)) ? 1 : 0;
+            const int equalsKnownLeftTop = (std::abs(c.minZ - 5.10125362) <= 1.0e-6) ? 1 : 0;
+            if (equalsKnownLeftTop != 0) {
+                matchedKnownTop = 1;
+            }
+            const int hasHigherDownTris = (c.maxZ > c.minZ + 1.0e-9) ? 1 : 0;
+            std::fprintf(stderr,
+                         "STEPLENS-1205-108-DIAG %s cluster%d minZ=%.9g areaWeightedCz=%.9g "
+                         "maxZ=%.9g xy=[%.9g,%.9g]x[%.9g,%.9g] area=%.9g triCount=%d "
+                         "skipAreaOrMinZ=%d skipNearBottom106=%d equalsKnownLeftTopZ=%.9g=%d "
+                         "hasHigherDownTris=%d\n",
+                         dumpClustersDiagTag, clusterIdx, c.minZ, c.cz, c.maxZ, c.minX, c.maxX, c.minY,
+                         c.maxY, c.area, c.count, skipAreaOrMinZ, skipNearBottom106, 5.10125362,
+                         equalsKnownLeftTop, hasHigherDownTris);
+            ++clusterIdx;
+        }
+        if (matchedKnownTop == 0) {
+            std::fprintf(stderr,
+                         "STEPLENS-1205-108-DIAG %s cluster-minZ-vs-knownLeftTopZ=对不上 "
+                         "knownLeftTopZ=5.10125362\n",
+                         dumpClustersDiagTag);
+        } else {
+            std::fprintf(stderr,
+                         "STEPLENS-1205-108-DIAG %s cluster-minZ-vs-knownLeftTopZ=对上 "
+                         "knownLeftTopZ=5.10125362\n",
+                         dumpClustersDiagTag);
+        }
+        std::fflush(stderr);
+    }
+
     std::size_t added = 0;
     for (const DownCluster& c : clusters) {
         if (!(c.area >= minArea) || !(c.minZ > 0.0)) {
@@ -555,7 +606,9 @@ std::size_t SupportPlan::generateFromCompensationMesh() {
     // 方案 T：贴板（补偿实体世界底面 zmin<=0）时仍收集高于底板的悬垂朝下簇；
     // 不得照搬方案 Q 的 allowPlateLevelPart=false 提前返回。
     // 底板簇：minZ<=0 跳过；实体底面靠近底板时，贴着该底面的簇亦跳过（见 appendSupportsFromDownwardMesh）。
-    const std::size_t added = appendSupportsFromDownwardMesh(/*allowPlateLevelPart=*/true, &meshFailed);
+    // 1205-108：仅第二遍此入口临时打印朝下簇；跳过条件与高度算法不变。
+    const std::size_t added = appendSupportsFromDownwardMesh(
+        /*allowPlateLevelPart=*/true, &meshFailed, "generateFromCompensationMesh");
     if (added == 0) {
         m_meshGenerateFailed = meshFailed;
         return 0;

@@ -96,7 +96,9 @@ private:
     // 由朝下三角面簇布置棱柱。allowPlateLevelPart：贴板（zmin<=0）时仍收集高于底板的悬垂。
     // 实体底面靠近底板时跳过贴着该底面的簇（避免近底短柱）；抬离底面时保留底面簇。
     // 成功返回条数；失败返回 0（由调用方决定是否回退规则棱柱 / 置失败标志）。
-    [[nodiscard]] std::size_t appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed);
+    // dumpClustersDiagTag 非空时（1205-108 临时）向 stderr 打印朝下簇；不改变跳过/高度。
+    [[nodiscard]] std::size_t appendSupportsFromDownwardMesh(bool allowPlateLevelPart, bool* meshFailed,
+                                                             const char* dumpClustersDiagTag = nullptr);
 
     [[nodiscard]] std::size_t appendRulePrismFromFixtureLocalBox(double heightZ);
 

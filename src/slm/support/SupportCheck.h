@@ -51,4 +51,9 @@ struct SupportCheckResult {
                                                const std::vector<SupportDefinition>& supports,
                                                const TopoDS_Shape* footprintShapeMm = nullptr,
                                                bool meshDriven = false);
+
+// StepLens-1205-108 临时诊断：与网格驱动贴合闸同一套顶面 5 点 DistShapeShape，打印采样点/最近点/dz/水平距；
+// 不改变判定。读完 CI 后删除。
+void dumpSupportNearestPointDiag(const char* tag, const TopoDS_Shape& solid,
+                                 const std::vector<SupportDefinition>& supports);
 } // namespace steplens::slm::support

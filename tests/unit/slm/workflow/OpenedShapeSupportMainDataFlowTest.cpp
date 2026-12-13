@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -173,6 +174,26 @@ void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* 
     BRepBndLib::Add(shape, box);
     box.SetGap(0.0);
     box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
+}
+
+// StepLens-1205-108：临时诊断，不改变断言；区分 #342 / #343。读完 Windows CI 后删除。
+void dumpOpenedSupportNearestPointDiag(const char* testTag, const steplens::slm::workflow::MainDataFlow& flow,
+                                       bool runMainPathOk) {
+    std::fprintf(stderr, "STEPLENS-1205-108-DIAG %s runMainPathOk=%d\n", testTag, runMainPathOk ? 1 : 0);
+    const auto& support2 = flow.secondPassSupportPlan();
+    const auto check2 = support2.check();
+    std::fprintf(stderr,
+                 "STEPLENS-1205-108-DIAG %s supportCheck status=%d message=%s supportCount=%zu "
+                 "meshDriven=%d meshFailed=%d\n",
+                 testTag, static_cast<int>(check2.status), check2.message.c_str(), support2.supportCount(),
+                 support2.lastGenerateMeshDriven() ? 1 : 0, support2.lastGenerateMeshFailed() ? 1 : 0);
+    if (flow.hasCompensationSolidMm()) {
+        steplens::slm::support::dumpSupportNearestPointDiag(testTag, flow.compensationSolidMm(),
+                                                            support2.supports());
+    } else {
+        std::fprintf(stderr, "STEPLENS-1205-108-DIAG %s compensationSolid missing\n", testTag);
+        std::fflush(stderr);
+    }
 }
 
 } // namespace
@@ -589,7 +610,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
-    if (!flow.runMainPath()) {
+    const bool mainOk342 = flow.runMainPath();
+    dumpOpenedSupportNearestPointDiag("#342", flow, mainOk342);
+    if (!mainOk342) {
         // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
         ASSERT_TRUE(flow.hasCompensationSolidMm());
         double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
@@ -712,7 +735,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
                   flow.configuredFirstPassPart().pose.translation.z,
               0.0);
 
-    if (!flow.runMainPath()) {
+    const bool mainOk343 = flow.runMainPath();
+    dumpOpenedSupportNearestPointDiag("#343", flow, mainOk343);
+    if (!mainOk343) {
         ADD_FAILURE() << flow.serializeTrace();
         FAIL();
     }

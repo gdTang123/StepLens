@@ -5,6 +5,7 @@
 #include "slm/export/TaskPackTypes.h"
 #include "slm/geom/BuildEnvelope.h"
 #include "slm/layout/LayoutTypes.h"
+#include "slm/support/SupportCheck.h"
 #include "slm/support/SupportTypes.h"
 
 #include <BRepAlgoAPI_Section.hxx>
@@ -1156,6 +1157,11 @@ bool MainDataFlow::runSecondPassChecks(bool regenerateSupports) {
         note << "; support-count=" << m_support2.supportCount();
         if (m_support2.lastGenerateRejectedNonPlanarBottom()) {
             note << "; non-planar-bottom";
+        }
+        // StepLens-1205-108 临时：第二遍支撑校核失败时打印未抑制支撑最近点诊断；不改变判定。
+        if (compensationSolidReady && !m_compensationSolidMm.IsNull()) {
+            support::dumpSupportNearestPointDiag("second-pass-support-fail", m_compensationSolidMm,
+                                                 m_support2.supports());
         }
     }
     record(FlowStage::SecondLayoutSupportCheck, ok, note.str());
