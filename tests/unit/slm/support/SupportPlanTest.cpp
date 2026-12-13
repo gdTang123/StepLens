@@ -13,6 +13,8 @@
 #include <Bnd_Box.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Shape.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
@@ -87,6 +89,21 @@ void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* 
     box.SetGap(0.0);
     box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
 }
+// 悬垂下表面绕 Y 微倾，使朝下簇 minZ 明显低于簇质心高度（模拟补偿网格翘曲）。
+// 用于钉死：柱高若误用整簇 minZ，顶面贴合闸会失败。
+TopoDS_Shape twoPadTiltedOverhangOnPlateMm(double tx, double ty, double tiltRadians) {
+    const TopoDS_Shape raw = twoPadOverhangLocalMm(6.0, 4.0);
+    gp_Trsf tilt;
+    tilt.SetRotation(gp_Ax1(gp_Pnt(20.0, 10.0, 6.0), gp_Dir(0.0, 1.0, 0.0)), tiltRadians);
+    BRepBuilderAPI_Transform tiltedX(raw, tilt, Standard_True);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(tiltedX.Shape(), &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    gp_Trsf place;
+    place.SetTranslation(gp_Vec(tx - xmin, ty - ymin, -zmin));
+    BRepBuilderAPI_Transform placedX(tiltedX.Shape(), place, Standard_True);
+    return placedX.Shape();
+}
+
 
 } // namespace
 
@@ -866,6 +883,41 @@ TEST(SlmSupportPlan, SecondPassPlateOverhangKeepsSupports) {
 }
 
 // 方案 T Out 2：两个贴板补偿体 AABB 接近、悬垂下表面不同 → 第二遍支撑集合可测不同。
+
+// 补偿式翘曲：悬垂下表面倾斜 → 簇 minZ 低于质心；柱高须用面积加权高度才能贴合过闸。
+// 回归 #342/#343：不得把 height 写回 c.minZ。
+TEST(SlmSupportPlan, SecondPassTiltedOverhangTopUsesClusterCentroidHeight) {
+    const double tx = 93.0;
+    const double ty = 103.0;
+    // ~2.3°：桥跨约 40 mm 时下表面高低差约 1.6 mm，大于附着带 0.5 mm。
+    const TopoDS_Shape overhang = twoPadTiltedOverhangOnPlateMm(tx, ty, 0.04);
+    double xmin = 0, ymin = 0, zmin = 0, xmax = 0, ymax = 0, zmax = 0;
+    aabbOfShape(overhang, &xmin, &ymin, &zmin, &xmax, &ymax, &zmax);
+    EXPECT_NEAR(zmin, 0.0, 1.0e-6);
+
+    steplens::slm::layout::PlacedPart part;
+    part.id = "second-tilted-overhang";
+    part.localBox = {{0.0, 0.0, 0.0}, {xmax - xmin, ymax - ymin, zmax - zmin}};
+    part.pose.translation = {xmin, ymin, zmin};
+    part.pose.yawRadians = 0.0;
+
+    steplens::slm::support::SupportPlan plan;
+    plan.setFixturePart(part);
+    plan.setPlacedFixtureShapeMm(overhang);
+    ASSERT_GE(plan.generateFromCompensationMesh(), 1u);
+    EXPECT_TRUE(plan.lastGenerateMeshDriven());
+
+    double maxTop = -1.0e9;
+    for (const auto& s : plan.exportableSupports()) {
+        const auto w = steplens::slm::support::worldAabbOf(s);
+        EXPECT_NEAR(w.min.z, 0.0, 1.0e-6);
+        maxTop = std::max(maxTop, w.max.z);
+    }
+    EXPECT_GT(maxTop, 1.0);
+    // 贴合闸：若 height 仍用整簇 minZ，顶面距翘曲下表面会超过 0.5 mm。
+    EXPECT_TRUE(plan.check().mayExport()) << plan.check().message;
+}
+
 TEST(SlmSupportPlan, SecondPassPlateSameAabbDifferentOverhangYieldsDifferentSupports) {
     const double tx = 88.0;
     const double ty = 98.0;

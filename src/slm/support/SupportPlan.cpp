@@ -463,7 +463,10 @@ std::size_t SupportPlan::appendSupportsFromDownwardMesh(bool allowPlateLevelPart
         sectionX = 2.0 * halfX;
         sectionY = 2.0 * halfY;
 
-        const double height = c.minZ;
+        // 柱顶用簇面积加权高度：整簇 minZ 可能来自柱截面外更低的朝下三角面，
+        // 会留下顶面距实体下表面 > 附着带的空隙（#342/#343 补偿网格贴合失败）。中心 40%
+        // 柱对准簇质心，c.cz 才是柱顶应对准的下表面高度。
+        const double height = c.cz;
 
         const layout::Vec3Mm localCenter = {cx, cy, m_part->localBox.min.z};
         const layout::Vec3Mm worldCenter = layout::transformLocalPointYaw(localCenter, m_part->pose);
