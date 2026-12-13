@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -173,6 +174,38 @@ void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* 
     BRepBndLib::Add(shape, box);
     box.SetGap(0.0);
     box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
+}
+
+// StepLens-1205-105：临时诊断，不改变断言；区分 #342 / #343。读完 Windows CI 后删除。
+void dumpOpenedSupportDiag(const char* testTag, const steplens::slm::workflow::MainDataFlow& flow,
+                           bool runMainPathOk) {
+    std::fprintf(stderr, "STEPLENS-1205-105-DIAG %s runMainPathOk=%d\n", testTag, runMainPathOk ? 1 : 0);
+    if (flow.hasCompensationSolidMm()) {
+        double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+        aabbOfShape(flow.compensationSolidMm(), &x0, &y0, &z0, &x1, &y1, &z1);
+        std::fprintf(stderr,
+                     "STEPLENS-1205-105-DIAG %s compensationSolid world.min.z=%.9g world.max.z=%.9g\n",
+                     testTag, z0, z1);
+    } else {
+        std::fprintf(stderr, "STEPLENS-1205-105-DIAG %s compensationSolid missing\n", testTag);
+    }
+    const auto& support2 = flow.secondPassSupportPlan();
+    const auto check2 = support2.check();
+    std::fprintf(stderr,
+                 "STEPLENS-1205-105-DIAG %s supportCheck status=%d message=%s supportCount=%zu "
+                 "meshDriven=%d meshFailed=%d\n",
+                 testTag, static_cast<int>(check2.status), check2.message.c_str(),
+                 support2.exportableSupports().size(), support2.lastGenerateMeshDriven() ? 1 : 0,
+                 support2.lastGenerateMeshFailed() ? 1 : 0);
+    std::size_t i = 0;
+    for (const auto& s : support2.exportableSupports()) {
+        ++i;
+        const auto w = steplens::slm::support::worldAabbOf(s);
+        std::fprintf(stderr,
+                     "STEPLENS-1205-105-DIAG %s support[%zu] id=%s world.min.z=%.9g world.max.z=%.9g\n",
+                     testTag, i, s.id.c_str(), w.min.z, w.max.z);
+    }
+    std::fflush(stderr);
 }
 
 } // namespace
@@ -589,7 +622,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
-    if (!flow.runMainPath()) {
+    const bool mainOk342 = flow.runMainPath();
+    dumpOpenedSupportDiag("#342", flow, mainOk342);
+    if (!mainOk342) {
         // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
         ASSERT_TRUE(flow.hasCompensationSolidMm());
         double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
@@ -712,7 +747,9 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
                   flow.configuredFirstPassPart().pose.translation.z,
               0.0);
 
-    if (!flow.runMainPath()) {
+    const bool mainOk343 = flow.runMainPath();
+    dumpOpenedSupportDiag("#343", flow, mainOk343);
+    if (!mainOk343) {
         ADD_FAILURE() << flow.serializeTrace();
         FAIL();
     }
