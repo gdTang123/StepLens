@@ -14,10 +14,23 @@ struct Vec2Mm {
     double y = 0.0;
 };
 
+// 截面轮廓角色：补偿实体/打开件与支撑分开保留，不得布尔并成一条零件轮廓。
+enum class SliceContourRole : std::uint8_t {
+    Part = 0,
+    Support = 1,
+};
+
 // 截面轮廓：闭合多边形或断裂线段。第一期合成几何，不冒称真实 STEP。
 struct SliceContour {
     std::vector<Vec2Mm> points;
     bool closed = true;
+    SliceContourRole role = SliceContourRole::Part;
+};
+
+// 第二遍未抑制支撑棱柱（局部盒 + 位姿），与 trianglesForSupportPrism 同源，非世界 AABB。
+struct SupportPrismMm {
+    layout::LocalAabbMm localBox;
+    layout::RigidPoseMm pose;
 };
 
 struct SliceLayer {
@@ -55,5 +68,15 @@ struct SliceCheckResult {
 struct SolidPrismMm {
     layout::WorldAabbMm box;
 };
+
+[[nodiscard]] inline const char* sliceContourRoleLabel(SliceContourRole role) noexcept {
+    switch (role) {
+    case SliceContourRole::Part:
+        return "part";
+    case SliceContourRole::Support:
+        return "support";
+    }
+    return "part";
+}
 
 } // namespace steplens::slm::slice

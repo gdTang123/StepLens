@@ -870,8 +870,7 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
 
     auto failClosed = [this](const std::string& why) {
         std::ostringstream note;
-        note << why << ";not-memory-only-second-pass-fallback"
-             << ";process-mid-brep-not-machine-ready"
+        note << why << ";not-memory-only-second-pass-fallback" << ";process-mid-brep-not-machine-ready"
              << ";not-LOCK-ARCH-1-or-3-unconditional-close";
         if (m_deform.realMeshTwoPassMin()) {
             note << ";real-mesh-two-pass-min";
@@ -979,13 +978,9 @@ bool MainDataFlow::persistAndReloadMidCompensationBrep() {
     m_midBrepReloaded = true;
 
     std::ostringstream note;
-    note << "mid-brep-reloaded-compensation"
-         << ";process-mid-brep-not-machine-ready"
-         << ";mid-part-process.brep"
-         << ";mid-compensation-solid.brep"
-         << ";not-memory-only-second-pass"
-         << ";not-LOCK-ARCH-1-or-3-unconditional-close"
-         << ";not-calibrated";
+    note << "mid-brep-reloaded-compensation" << ";process-mid-brep-not-machine-ready"
+         << ";mid-part-process.brep" << ";mid-compensation-solid.brep" << ";not-memory-only-second-pass"
+         << ";not-LOCK-ARCH-1-or-3-unconditional-close" << ";not-calibrated";
     if (m_deform.realMeshTwoPassMin()) {
         note << ";real-mesh-two-pass-min";
     } else {
@@ -1309,6 +1304,17 @@ bool MainDataFlow::runSliceAndPack() {
         }
         m_slice.setPlacedShapeMm(sliced);
         m_slice.markSlicingCompensationSolid(true);
+        // 方案 U：第二遍未抑制支撑水平截面写入对应层；来源 exportableSupports（已排除 suppressed）。
+        // 支撑轮廓与补偿 Solid 截面分开保留，不布尔合并。
+        {
+            const std::vector<support::SupportDefinition> exportable = m_support2.exportableSupports();
+            std::vector<slice::SupportPrismMm> supportPrisms;
+            supportPrisms.reserve(exportable.size());
+            for (const support::SupportDefinition& s : exportable) {
+                supportPrisms.push_back(slice::SupportPrismMm{s.localBox, s.pose});
+            }
+            m_slice.setSupportPrisms(std::move(supportPrisms));
+        }
     } else {
         // 合成夹具（m_openedSource==false）：第二遍世界 AABB 矩形层对照。
         const layout::PlacedPart second = makeSecondPassPart();
@@ -1336,20 +1342,23 @@ bool MainDataFlow::runSliceAndPack() {
              << "; not-LOCK-ARCH-1-or-3-unconditional-close";
         note << (m_deform.realMeshTwoPassMin() ? "; real-mesh-two-pass-min" : "; not-real-mesh-two-pass");
         if (m_slice.slicingCompensationSolid()) {
-            note << "; slice-compensation-solid"
-                 << "; source=compensation-solid-horizontal-section"
+            note << "; slice-compensation-solid" << "; source=compensation-solid-horizontal-section"
                  << "; already-placed-compensation-solid";
+            if (!m_slice.supportPrisms().empty()) {
+                note << "; second-pass-unsuppressed-support-sections=" << m_slice.supportPrisms().size()
+                     << "; support-roles-separate";
+            } else {
+                note << "; no-unsuppressed-second-pass-support-contours";
+            }
             if (m_midBrepReloaded) {
                 note << "; mid-brep-reloaded-compensation";
             }
             m_slicedCompensationSolid = sliceCheck.mayExport();
         } else if (m_slice.hasPlacedShapeMm()) {
             // 不应再作为 opened 成功主路径；保留字样仅供非工作流单元对照。
-            note << "; slice-opens-part-not-compensation"
-                 << "; source=opened-brep-horizontal-section";
+            note << "; slice-opens-part-not-compensation" << "; source=opened-brep-horizontal-section";
         } else {
-            note << "; source=synthetic-or-second-pass-aabb-prism"
-                 << "; not-opened-compensation-solid-slice";
+            note << "; source=synthetic-or-second-pass-aabb-prism" << "; not-opened-compensation-solid-slice";
         }
         record(FlowStage::SlicePreview, sliceCheck.mayExport(), note.str());
     }
