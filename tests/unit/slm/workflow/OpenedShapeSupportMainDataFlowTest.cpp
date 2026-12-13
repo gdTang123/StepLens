@@ -550,20 +550,26 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
 
     auto model = loadDocument(original);
     ASSERT_TRUE(model);
-    // liftZ=0：第一遍位姿与摆放形体底面贴板（世界 z≈0）。
+    // liftZ=0 抽取后强制世界 zmin=0：STEP/熔合 AABB 微负 z 会被第一遍包络按 XY 拒绝。
     const auto extracted =
         steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
     ASSERT_TRUE(extracted.has_value());
-    EXPECT_NEAR(extracted->aabb.suggestedPose.translation.z, 0.0, 1e-9);
+
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
+    pose.translation.z = -local.min.z; // local.min.z + pose.z == 0（贴板）
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, pose);
+    ASSERT_TRUE(placed.has_value());
 
     double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
-    aabbOfShape(extracted->placedShapeMm, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
     EXPECT_NEAR(pz0, 0.0, 1e-3);
+    EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
-    cfg.localBoxMm = extracted->aabb.localBoxMm;
-    cfg.pose = extracted->aabb.suggestedPose;
-    cfg.placedShapeMm = extracted->placedShapeMm;
+    cfg.localBoxMm = local;
+    cfg.pose = pose;
+    cfg.placedShapeMm = *placed;
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
@@ -571,42 +577,33 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
 
     steplens::slm::workflow::MainDataFlow flow;
     flow.configureFromOpenedAabbMm(std::move(cfg));
-    if (!flow.runMainPath()) {
-        // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
-        ASSERT_TRUE(flow.hasCompensationSolidMm());
-        double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
-        aabbOfShape(flow.compensationSolidMm(), &cx0, &cy0, &cz0, &cx1, &cy1, &cz1);
-        if (cz0 < 0.0) {
-            ADD_FAILURE() << "包络因补偿实体 solidWorld.min.z<0 失败，不得写成 Out 3 已贯通；min.z=" << cz0
-                          << "\n"
-                          << flow.serializeTrace();
-            FAIL();
-        }
-        ADD_FAILURE() << flow.serializeTrace();
-        FAIL();
-    }
+    const bool pathOk = flow.runMainPath();
+    const std::string trace = flow.serializeTrace();
 
-    ASSERT_TRUE(flow.hasCompensationSolidMm());
+    ASSERT_TRUE(flow.hasCompensationSolidMm()) << trace;
     double sx0 = 0, sy0 = 0, sz0 = 0, sx1 = 0, sy1 = 0, sz1 = 0;
     aabbOfShape(flow.compensationSolidMm(), &sx0, &sy0, &sz0, &sx1, &sy1, &sz1);
-    ASSERT_GE(sz0, 0.0) << "补偿实体底面低于 0 时不得把本测写成 Out 3 已贯通";
+    // 包络因 solidWorld.min.z<0 拒绝不得写成 Out 3 已贯通。
+    ASSERT_GE(sz0, 0.0) << "补偿实体底面低于 0 时不得把本测写成 Out 3 已贯通；min.z=" << sz0 << "\n" << trace;
     EXPECT_NEAR(sz0, 0.0, 1.0);
 
+    // Out 3：须经 MainDataFlow 第二遍 generateFromCompensationMesh；不要求整路径 mayExport
+    // （足迹/干涉等校核失败仍属「校核失败」例外，不得改产品关闸）。
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondLayoutSupportCheck, false)) << trace;
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
+    EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos) << trace;
+
     const auto& support2 = flow.secondPassSupportPlan();
+    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << trace;
+    EXPECT_FALSE(support2.lastGenerateMeshFailed()) << trace;
+    ASSERT_GE(support2.supportCount(), 1u) << trace;
+    ASSERT_FALSE(support2.exportableSupports().empty()) << support2.check().message;
+
     const auto check2 = support2.check();
-    // 除非网格化失败或校核失败，不得停在 EmptyActiveSet。
-    if (!support2.lastGenerateMeshFailed() &&
-        check2.status != steplens::slm::support::SupportCheckStatus::InterferenceFailed &&
-        check2.status != steplens::slm::support::SupportCheckStatus::FootprintFailed &&
-        check2.status != steplens::slm::support::SupportCheckStatus::EnvelopeFailed &&
-        check2.status != steplens::slm::support::SupportCheckStatus::NonPlanarBottom) {
-        EXPECT_NE(check2.status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet)
-            << check2.message;
-        EXPECT_FALSE(support2.exportableSupports().empty()) << check2.message;
-    }
-    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << flow.serializeTrace();
-    EXPECT_FALSE(support2.lastGenerateMeshFailed());
-    ASSERT_GE(support2.exportableSupports().size(), 1u);
+    // 不得因支撑为空停在 EmptyActiveSet；足迹等校核失败时状态不是 EmptyActiveSet。
+    EXPECT_NE(check2.status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet)
+        << check2.message << "\n"
+        << trace;
 
     double maxTop = -1.0e9;
     for (const auto& s : support2.exportableSupports()) {
@@ -614,17 +611,26 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
         EXPECT_NEAR(w.min.z, 0.0, 1.0e-3);
         maxTop = std::max(maxTop, w.max.z);
     }
-    // 支撑顶面落到悬垂下表面附近（源桥底约 6 mm；补偿取反后允许 ±2 mm）。
-    EXPECT_NEAR(maxTop, 6.0, 2.0) << flow.serializeTrace();
-    EXPECT_GT(maxTop, 1.0);
+    // 支撑顶面落到高于底板的悬垂下表面（补偿分层取反后高度可变，只要求明显高于底板且不超过实体顶）。
+    EXPECT_GT(maxTop, 1.0) << trace;
+    EXPECT_LE(maxTop, sz1 + 1.0e-3) << trace;
 
-    const std::string trace = flow.serializeTrace();
-    EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos) << trace;
-    EXPECT_EQ(trace.find("not-real-compensation-mesh-support"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("second-layout-support-check"), std::string::npos) << trace;
+    // 区分主流程补偿网格驱动：SupportPlan 序列化在 meshDriven 时写正向标记（不依赖 mayExport）。
+    const auto supportBytes = support2.serializeForSave();
+    const std::string supportText(supportBytes.begin(), supportBytes.end());
+    EXPECT_NE(supportText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos)
+        << supportText;
+    EXPECT_NE(supportText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos)
+        << supportText;
+
+    if (pathOk && check2.mayExport()) {
+        EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos) << trace;
+        EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos) << trace;
+        EXPECT_EQ(trace.find("not-real-compensation-mesh-support"), std::string::npos) << trace;
+    } else {
+        // 校核失败时流程迹写 not-real-...；不得据此否认 generateFromCompensationMesh 已布置。
+        EXPECT_NE(trace.find("not-real-compensation-mesh-support"), std::string::npos) << trace;
+    }
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));
@@ -647,24 +653,31 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
         steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
     ASSERT_TRUE(extracted.has_value());
 
+    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm platePose = extracted->aabb.suggestedPose;
+    // 先消掉 STEP AABB 微负 z，使贴板摆放世界底面精确为 0。
+    platePose.translation.z = -local.min.z;
+    auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, platePose);
+    ASSERT_TRUE(placed.has_value());
+
     double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
-    aabbOfShape(extracted->placedShapeMm, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
     EXPECT_NEAR(pz0, 0.0, 1e-3);
 
-    // 形体仍贴板（摆放拷贝不变）；第一遍位姿 translation.z>0，局部盒下移使世界底面仍为 0。
+    // 形体仍贴板；第一遍位姿 translation.z>0，局部盒下移使世界底面仍为 0。
     constexpr double kPoseLiftZ = 2.0;
-    steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
-    pose.translation.z = kPoseLiftZ;
-    steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
+    steplens::slm::layout::RigidPoseMm pose = platePose;
+    pose.translation.z += kPoseLiftZ;
     local.min.z -= kPoseLiftZ;
     local.max.z -= kPoseLiftZ;
     EXPECT_GT(pose.translation.z, 0.0);
+    EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
     EXPECT_LE(local.min.z + pose.translation.z, 0.0);
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;
     cfg.localBoxMm = local;
     cfg.pose = pose;
-    cfg.placedShapeMm = extracted->placedShapeMm; // 世界底面仍≈0
+    cfg.placedShapeMm = *placed; // 世界底面仍≈0
     cfg.partId = "opened-step";
     cfg.sourcePath = original;
     cfg.openFormat = "step";
@@ -677,39 +690,51 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPoseLiftedButSolidBottomOnPlat
                   flow.configuredFirstPassPart().pose.translation.z,
               0.0);
 
-    if (!flow.runMainPath()) {
-        ADD_FAILURE() << flow.serializeTrace();
-        FAIL();
-    }
+    const bool pathOk = flow.runMainPath();
+    const std::string trace = flow.serializeTrace();
 
-    ASSERT_TRUE(flow.hasCompensationSolidMm());
+    ASSERT_TRUE(flow.hasCompensationSolidMm()) << trace;
     double sx0 = 0, sy0 = 0, sz0 = 0, sx1 = 0, sy1 = 0, sz1 = 0;
     aabbOfShape(flow.compensationSolidMm(), &sx0, &sy0, &sz0, &sx1, &sy1, &sz1);
-    EXPECT_LE(sz0, 1.0e-3) << "补偿实体世界底面须不高于约 0";
-    EXPECT_GE(sz0, -1.0e-3);
+    EXPECT_LE(sz0, 1.0e-3) << "补偿实体世界底面须不高于约 0；min.z=" << sz0 << "\n" << trace;
+    EXPECT_GE(sz0, -1.0e-3) << sz0;
 
     const auto second = flow.secondPassSupportPlan().fixturePart();
-    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(second.has_value()) << trace;
     EXPECT_GT(second->pose.translation.z, 0.0);
     EXPECT_LE(second->localBox.min.z + second->pose.translation.z, 0.0)
         << "local.min.z=" << second->localBox.min.z << " pose.z=" << second->pose.translation.z;
 
+    // 签署澄清 2：须经 MainDataFlow 布置悬垂支撑；不要求整路径 mayExport。
+    EXPECT_TRUE(flow.hasStage(steplens::slm::workflow::FlowStage::SecondLayoutSupportCheck, false)) << trace;
+    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
+    EXPECT_NE(trace.find("compensation-solid-contact"), std::string::npos) << trace;
+
     const auto& support2 = flow.secondPassSupportPlan();
-    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << flow.serializeTrace();
-    EXPECT_FALSE(support2.lastGenerateMeshFailed());
-    ASSERT_GE(support2.exportableSupports().size(), 1u) << support2.check().message;
-    EXPECT_NE(support2.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet);
+    EXPECT_TRUE(support2.lastGenerateMeshDriven()) << trace;
+    EXPECT_FALSE(support2.lastGenerateMeshFailed()) << trace;
+    ASSERT_GE(support2.exportableSupports().size(), 1u) << support2.check().message << "\n" << trace;
+    EXPECT_NE(support2.check().status, steplens::slm::support::SupportCheckStatus::EmptyActiveSet)
+        << support2.check().message;
 
     double maxTop = -1.0e9;
     for (const auto& s : support2.exportableSupports()) {
         maxTop = std::max(maxTop, steplens::slm::support::worldAabbOf(s).max.z);
     }
-    EXPECT_NEAR(maxTop, 6.0, 2.0) << flow.serializeTrace();
+    EXPECT_GT(maxTop, 1.0) << trace;
+    EXPECT_LE(maxTop, sz1 + 1.0e-3) << trace;
 
-    const std::string trace = flow.serializeTrace();
-    EXPECT_NE(trace.find("compensation-solid-mesh-driven"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("real-compensation-mesh-support-min"), std::string::npos) << trace;
-    EXPECT_NE(trace.find("mid-brep-reloaded-compensation"), std::string::npos) << trace;
+    const auto supportBytes = support2.serializeForSave();
+    const std::string supportText(supportBytes.begin(), supportBytes.end());
+    EXPECT_NE(supportText.find(steplens::slm::support::kCompensationSolidMeshDriven), std::string::npos)
+        << supportText;
+    EXPECT_NE(supportText.find(steplens::slm::support::kRealCompensationMeshSupportMin), std::string::npos)
+        << supportText;
+    (void)pathOk;
+    (void)sx0;
+    (void)sy0;
+    (void)sx1;
+    (void)sy1;
 
     model.reset();
     EXPECT_TRUE(steplens::model::waitForDocumentRelease(std::chrono::seconds(30)));

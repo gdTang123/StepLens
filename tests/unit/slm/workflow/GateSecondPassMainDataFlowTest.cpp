@@ -9,7 +9,9 @@
 #include "slm/ui/OpenedDocumentShape.h"
 #include "slm/workflow/MainDataFlow.h"
 
+#include <BRepBndLib.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <Bnd_Box.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <STEPControl_Writer.hxx>
 #include <TopoDS_Shape.hxx>
@@ -67,6 +69,14 @@ std::shared_ptr<const steplens::model::DocumentModel> loadDocument(const std::fi
 std::vector<std::uint8_t> readBytes(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void aabbOfShape(const TopoDS_Shape& shape, double* xmin, double* ymin, double* zmin, double* xmax,
+                 double* ymax, double* zmax) {
+    Bnd_Box box;
+    BRepBndLib::Add(shape, box);
+    box.SetGap(0.0);
+    box.Get(*xmin, *ymin, *zmin, *xmax, *ymax, *zmax);
 }
 
 } // namespace
@@ -306,11 +316,21 @@ TEST(SlmGateSecondPass, ProgrammaticAdjustThenExportAfterInterference) {
     ASSERT_GE(flow.secondPassSupportPlan().supportCount(), 1u);
     const std::string id = flow.secondPassSupportPlan().supports().front().id;
     const auto pose = flow.secondPassSupportPlan().supports().front().pose;
-    const double liftZ = extracted->aabb.suggestedPose.translation.z;
+    // 方案 U 后切片层范围含未抑制支撑：高度须接到补偿实体底面，避免支撑顶与实体底之间出现空层
+    // 导致 continueAfterSecondPassOk→runSliceAndPack 失败。不得只用第一遍 liftZ（补偿底常略高）。
+    ASSERT_TRUE(flow.hasCompensationSolidMm());
+    double cx0 = 0, cy0 = 0, cz0 = 0, cx1 = 0, cy1 = 0, cz1 = 0;
+    aabbOfShape(flow.compensationSolidMm(), &cx0, &cy0, &cz0, &cx1, &cy1, &cz1);
+    (void)cx0;
+    (void)cy0;
+    (void)cx1;
+    (void)cy1;
+    (void)cz1;
+    const double supportHeight = std::max(1.0, cz0 - pose.translation.z);
     ASSERT_TRUE(flow.secondPassSetGeometry(
-        id, steplens::slm::layout::makeBoxFromOrigin(4.0, 4.0, std::max(1.0, liftZ)), pose));
+        id, steplens::slm::layout::makeBoxFromOrigin(4.0, 4.0, supportHeight), pose));
     ASSERT_TRUE(flow.applySecondPassEditableAdjust());
-    ASSERT_TRUE(flow.continueAfterSecondPassOk());
+    ASSERT_TRUE(flow.continueAfterSecondPassOk()) << flow.serializeTrace();
     EXPECT_TRUE(flow.mayExport());
     const std::string trace = flow.serializeTrace();
     EXPECT_NE(trace.find("second-pass-envelope-ok"), std::string::npos);
