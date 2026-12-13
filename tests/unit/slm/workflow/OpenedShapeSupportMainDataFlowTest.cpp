@@ -554,16 +554,28 @@ TEST(SlmOpenedShapeSupportMainDataFlow, SecondPassPlateOverhangKeepsSupportsViaM
     const auto extracted =
         steplens::slm::ui::extractOpenedDocumentShapeMm(*model, std::nullopt, original, "step", 0.0);
     ASSERT_TRUE(extracted.has_value());
+    // 前置：抽取器在 liftZ=0 时给出的建议位姿 z 须为 0（读 suggestedPose，须在改写 pose 之前）。
+    EXPECT_NEAR(extracted->aabb.suggestedPose.translation.z, 0.0, 1e-9);
+
+    // 原对象：抽取器摆放拷贝的世界底面约贴板（容差保持 1e-3，不因微负 z 放宽）。
+    double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
+    aabbOfShape(extracted->placedShapeMm, &px0, &py0, &pz0, &px1, &py1, &pz1);
+    EXPECT_NEAR(pz0, 0.0, 1e-3);
 
     steplens::slm::layout::LocalAabbMm local = extracted->aabb.localBoxMm;
     steplens::slm::layout::RigidPoseMm pose = extracted->aabb.suggestedPose;
-    pose.translation.z = -local.min.z; // local.min.z + pose.z == 0（贴板）
+    pose.translation.z = -local.min.z; // local.min.z + pose.z == 0（贴板）；不得代替上方 suggestedPose 断言
     auto placed = steplens::slm::ui::copyOpenedShapePlacedMm(*model, std::nullopt, pose);
     ASSERT_TRUE(placed.has_value());
 
-    double px0 = 0, py0 = 0, pz0 = 0, px1 = 0, py1 = 0, pz1 = 0;
-    aabbOfShape(*placed, &px0, &py0, &pz0, &px1, &py1, &pz1);
-    EXPECT_NEAR(pz0, 0.0, 1e-3);
+    // 强制底面为 0 的重摆拷贝：构造自洽检查（非替代上方原对象 pz0）。
+    double rx0 = 0, ry0 = 0, rz0 = 0, rx1 = 0, ry1 = 0, rz1 = 0;
+    aabbOfShape(*placed, &rx0, &ry0, &rz0, &rx1, &ry1, &rz1);
+    (void)rx0;
+    (void)ry0;
+    (void)rx1;
+    (void)ry1;
+    EXPECT_NEAR(rz0, 0.0, 1e-3);
     EXPECT_NEAR(local.min.z + pose.translation.z, 0.0, 1e-12);
 
     steplens::slm::workflow::OpenedAabbFlowConfig cfg;

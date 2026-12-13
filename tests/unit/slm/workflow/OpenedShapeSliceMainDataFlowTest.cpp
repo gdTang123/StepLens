@@ -190,15 +190,23 @@ TEST(SlmOpenedShapeSliceMainDataFlow, StepBoxYawZeroSlicesCompensationSolidNotOp
     EXPECT_EQ(openedOnly.layerCount(), 500u);
 
     // 方案 U：工作流切片层范围含第二遍未抑制支撑；对照须叠同组支撑棱柱，否则 layerCount 会系统性偏小。
+    // 支撑棱柱从 SupportPlan::exportableSupports 独立重建，不取自被测 slice.supportPrisms()。
     // 仍验证主路径切的是补偿 Solid（非打开件），不得削弱「跟补偿、不跟打开件」断言。
+    std::vector<steplens::slm::slice::SupportPrismMm> independentSupports;
+    const auto exportable = flow.secondPassSupportPlan().exportableSupports();
+    independentSupports.reserve(exportable.size());
+    for (const auto& s : exportable) {
+        independentSupports.push_back(steplens::slm::slice::SupportPrismMm{s.localBox, s.pose});
+    }
     steplens::slm::slice::SlicePreview compOnly;
     compOnly.setPlacedShapeMm(flow.compensationSolidMm());
     compOnly.markSlicingCompensationSolid(true);
-    compOnly.setSupportPrisms(slice.supportPrisms());
+    compOnly.setSupportPrisms(std::move(independentSupports));
     compOnly.rebuildLayers();
     ASSERT_GT(compOnly.layerCount(), 0u);
     EXPECT_EQ(slice.layerCount(), compOnly.layerCount());
     EXPECT_FALSE(slice.supportPrisms().empty()) << flow.serializeTrace();
+    EXPECT_EQ(slice.supportPrisms().size(), exportable.size()) << flow.serializeTrace();
     EXPECT_GT(slice.layerCount(), openedOnly.layerCount());
 
     const std::size_t midIdx = std::min<std::size_t>(200, slice.layerCount() / 2);
