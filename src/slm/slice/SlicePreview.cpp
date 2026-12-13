@@ -50,6 +50,8 @@ layout::WorldAabbMm aabbFromShape(const TopoDS_Shape& shape) {
     }
     Bnd_Box box;
     BRepBndLib::Add(shape, box);
+    // 与排版包络相同：清掉顶点容差膨胀。贴板底面 z=0 的容差不得被当成 min.z<0。
+    box.SetGap(0.0);
     if (box.IsVoid()) {
         return out;
     }

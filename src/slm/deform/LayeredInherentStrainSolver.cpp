@@ -8,12 +8,16 @@
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRep_Builder.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepGProp.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
@@ -23,9 +27,12 @@
 #include <TopExp_Explorer.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Shell.hxx>
 #include <TopoDS_Wire.hxx>
+#include <Precision.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
@@ -299,6 +306,93 @@ bool discretizeWirePoints(const TopoDS_Wire& wire, int targetCount, std::vector<
                                     p0.Z() * (1.0 - f) + p1.Z() * f));
     }
     return pointsOut->size() >= 3;
+}
+
+TopoDS_Wire wireAtConstantZ(const TopoDS_Wire& wire, double z) {
+    if (wire.IsNull()) {
+        return {};
+    }
+    BRepBuilderAPI_MakePolygon poly;
+    gp_Pnt previous;
+    bool have = false;
+    for (BRepTools_WireExplorer exp(wire); exp.More(); exp.Next()) {
+        gp_Pnt p = BRep_Tool::Pnt(exp.CurrentVertex());
+        p.SetZ(z);
+        if (have && p.Distance(previous) <= 1.0e-8) {
+            continue;
+        }
+        poly.Add(p);
+        previous = p;
+        have = true;
+    }
+    if (!have) {
+        return {};
+    }
+    poly.Close();
+    if (!poly.IsDone()) {
+        return {};
+    }
+    return poly.Wire();
+}
+
+// ThruSections 在 CheckCompatibility(false) 且各层顶点数不一致时，会在裙边接缝和
+// 某一站侧壁留下不共边的孔。水平截面穿过孔就是未闭合轮廓。只给闭合自由边界补面，
+// 不改已有曲面，也不放宽切片闭合判定。
+TopoDS_Shape fillClosedFreeBounds(const TopoDS_Shape& solid) {
+    if (solid.IsNull()) {
+        return solid;
+    }
+    BRep_Builder builder;
+    TopoDS_Compound faces;
+    builder.MakeCompound(faces);
+    int nFace = 0;
+    for (TopExp_Explorer faceIt(solid, TopAbs_FACE); faceIt.More(); faceIt.Next()) {
+        builder.Add(faces, faceIt.Current());
+        ++nFace;
+    }
+    if (nFace == 0) {
+        return solid;
+    }
+    // 自由边端点常几何重合但不共享顶点；用缝合容差把它们收成闭合线框。
+    ShapeAnalysis_FreeBounds bounds(faces, 1.0e-4, Standard_False, Standard_True);
+    const TopoDS_Compound& closed = bounds.GetClosedWires();
+    std::vector<TopoDS_Face> patches;
+    for (TopExp_Explorer wireIt(closed, TopAbs_WIRE); wireIt.More(); wireIt.Next()) {
+        const TopoDS_Wire wire = TopoDS::Wire(wireIt.Current());
+        BRepBuilderAPI_MakeFace faceMaker(wire, Standard_True);
+        if (!faceMaker.IsDone()) {
+            continue;
+        }
+        patches.push_back(faceMaker.Face());
+    }
+    if (patches.empty()) {
+        return solid;
+    }
+    BRepBuilderAPI_Sewing sewer(1.0e-4);
+    for (TopExp_Explorer faceIt(solid, TopAbs_FACE); faceIt.More(); faceIt.Next()) {
+        sewer.Add(faceIt.Current());
+    }
+    for (const TopoDS_Face& patch : patches) {
+        sewer.Add(patch);
+    }
+    sewer.Perform();
+    const TopoDS_Shape sewn = sewer.SewedShape();
+    if (sewn.IsNull()) {
+        return solid;
+    }
+    if (sewn.ShapeType() == TopAbs_SOLID) {
+        return sewn;
+    }
+    BRepBuilderAPI_MakeSolid solidMaker;
+    bool anyShell = false;
+    for (TopExp_Explorer shellIt(sewn, TopAbs_SHELL); shellIt.More(); shellIt.Next()) {
+        solidMaker.Add(TopoDS::Shell(shellIt.Current()));
+        anyShell = true;
+    }
+    if (!anyShell || !solidMaker.IsDone()) {
+        return solid;
+    }
+    return solidMaker.Shape();
 }
 
 } // namespace
@@ -930,6 +1024,20 @@ TopoDS_Shape LayeredInherentStrainSolver::buildLayeredSectionInverseSolidMm(std:
     } else {
         BRepOffsetAPI_ThruSections thru(Standard_True, Standard_True, 1.0e-3);
         thru.CheckCompatibility(Standard_False);
+        // 首层取反截面在层中面，再减去释放位移后底面悬在贴板形体之上（约 0.3 mm）。
+        // 已摆放底面在 z=0 的 1e-3 内时，用同一多边形落到 z=0 再放样，补偿实体才贴板。
+        // 不得落到 0 以下（包络拒绝 solidWorld.min.z<0）。
+        const bool placedBottomOnPlate = m_originZ <= 1.0e-3 && m_originZ >= -1.0e-3;
+        if (placedBottomOnPlate && layers.front().zPlane > 1.0e-6) {
+            // 线框落在 z=0 时顶点容差会让 AddOptimal 包围盒探出 Precision::Confusion，
+            // 第二遍世界 min.z<0 被包络拒绝。几何底面抬到该容差，膨胀后的底仍为 0。
+            const TopoDS_Wire plateWire = wireAtConstantZ(layers.front().wire, Precision::Confusion());
+            if (plateWire.IsNull()) {
+                return fail(
+                    "compensation-solid-build-failed;非 loft 回退;not-loft-prism-fallback;plate-wire-failed");
+            }
+            thru.AddWire(plateWire);
+        }
         // 底面重复一小段竖直裙边，避免截口落在斜面上导致足迹小于外接盒。
         thru.AddWire(layers.front().wire);
         {
@@ -959,7 +1067,7 @@ TopoDS_Shape LayeredInherentStrainSolver::buildLayeredSectionInverseSolidMm(std:
             return fail(
                 "compensation-solid-build-failed;非 loft 回退;not-loft-prism-fallback;thru-sections-failed");
         }
-        solid = thru.Shape();
+        solid = fillClosedFreeBounds(thru.Shape());
     }
 
     if (solid.IsNull()) {
