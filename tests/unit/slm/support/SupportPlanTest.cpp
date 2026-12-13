@@ -104,7 +104,6 @@ TopoDS_Shape twoPadTiltedOverhangOnPlateMm(double tx, double ty, double tiltRadi
     return placedX.Shape();
 }
 
-
 } // namespace
 
 TEST(SlmSupportPlan, GeneratesEditableSupportForElevatedFixture) {
