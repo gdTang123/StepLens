@@ -19,6 +19,7 @@ set(STEPLENS_OCCT_KERNEL_TOOLKITS
     TKShHealing
     TKBO
     TKBool
+    TKOffset
 )
 
 set(STEPLENS_OCCT_IO_TOOLKITS

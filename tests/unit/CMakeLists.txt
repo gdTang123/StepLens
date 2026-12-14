@@ -373,3 +373,9 @@ if(NOT STEPLENS_CORE_ONLY)
             TIMEOUT 90
             LABELS app_exit)
 endif()
+
+# WP-SCAF：独立 SLM 契约测试，不把源码塞进 steplens_tests。
+if(TARGET steplens_slm_common)
+    add_subdirectory(slm)
+endif()
+

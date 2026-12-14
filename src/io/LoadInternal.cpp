@@ -21,6 +21,14 @@ namespace {
 
 std::atomic<HeapReleasePendingProbe> g_pendingProbe{nullptr};
 
+#if defined(__GLIBC__)
+// 必须早于第一次大块 free。阈值一旦被 glibc 抬高，本进程后面的文件就收不回来。
+__attribute__((constructor(101))) void lockGlibcHeapThresholds() noexcept {
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+}
+#endif
+
 } // namespace
 
 void setHeapReleasePendingProbe(HeapReleasePendingProbe probe) noexcept {
